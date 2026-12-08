@@ -1,16 +1,20 @@
-// Entry point: wires storage, the database client and the screens together.
+// Entry point: wires storage, accounts, the database client and the screens together.
 import { CONFIG } from "../config.js";
 import { createApi } from "./api.js";
+import { createAuth } from "./auth.js";
 import { parseJoinHash } from "./logic.js";
-import { createStore, loadSaved, persist, persistedChanged } from "./store.js";
+import { STORAGE_KEY_NAME, createStore, loadSaved, persist, persistedChanged, readSavedSession } from "./store.js";
 import { createSync } from "./sync.js";
+import { createAccount } from "./ui/account.js";
 import { detectPlatform, h, toast } from "./ui/dom.js";
 import { createHome } from "./ui/home.js";
 import { brandMark } from "./ui/install.js";
-import { createOnboarding } from "./ui/onboarding.js";
 
 const root = document.getElementById("app");
 const platform = detectPlatform();
+// The last invite that was joined or turned down on this device. An installed iPhone app
+// reopens at the invite link it was added from, and must not ask about it every time.
+const HANDLED_INVITE_KEY = "waterpact.handledInvite";
 
 // iPhones launch a home-screen app at the address it was added from, which is how an
 // invite survives installation. A manifest would override that address, so it is left out there.
@@ -29,10 +33,27 @@ function registerServiceWorker() {
 }
 
 function showSetupNeeded() {
-  root.replaceChildren(h("main", { class: "onboard" },
+  root.replaceChildren(h("main", { class: "auth" },
     brandMark(),
-    h("h1", { text: "Almost there" }),
-    h("p", { class: "lede", text: "This copy of Water Pact isn't connected to its database yet. Add the project URL and publishable key to config.js, then reload." })));
+    h("div", { class: "auth-hero" },
+      h("h1", { text: "Almost there" }),
+      h("p", { class: "lede", text: "This copy of Water Pact isn't connected to its database yet. Add the project URL and publishable key to config.js, then reload." }))));
+}
+
+function readHandledInvite() {
+  try {
+    return localStorage.getItem(HANDLED_INVITE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function rememberHandledInvite(code) {
+  try {
+    localStorage.setItem(HANDLED_INVITE_KEY, code);
+  } catch {
+    // Storage is blocked: the worst case is being asked about the same invite again.
+  }
 }
 
 function start() {
@@ -49,53 +70,70 @@ function start() {
   store.subscribe((state, prev) => {
     if (!persistedChanged(state, prev) || persist(state) || storageWarned) return;
     storageWarned = true;
-    toast("This browser is blocking storage, so your log won't be remembered here.");
+    toast("This browser is blocking storage, so you'll need to log in again next time.");
   });
 
-  const api = createApi({ url: CONFIG.supabaseUrl, key: CONFIG.supabaseKey });
-  const sync = createSync({ api, store, notify: toast });
+  const auth = createAuth({ url: CONFIG.supabaseUrl, key: CONFIG.supabaseKey });
+  const api = createApi({
+    url: CONFIG.supabaseUrl, key: CONFIG.supabaseKey, auth,
+    getSession: () => store.get().session,
+    setSession: (session) => store.set({ session }),
+  });
+  const sync = createSync({ api, auth, store, notify: toast });
 
-  let joinCode = parseJoinHash(location.hash);
   let installPrompt = null;
   const ctx = Object.freeze({
-    api, store, sync, platform,
-    joinCode: () => joinCode,
-    setJoinCode: (code) => { joinCode = code; },
+    api, auth, store, sync, platform,
     installPrompt: () => installPrompt,
     inviteUrl: (code) => `${location.origin}${location.pathname}#join=${code}`,
   });
 
+  /**
+   * An invite link in the address is kept until it has been acted on.
+   * At startup, an invite already dealt with is skipped: phones reopen the app at the
+   * address it was last on. A link tapped while the app is open always counts.
+   */
+  function noteInviteInAddress({ atStartup = false } = {}) {
+    const code = parseJoinHash(location.hash);
+    if (!code || code === store.get().pendingInvite) return;
+    if (atStartup && code === readHandledInvite()) return;
+    store.set({ pendingInvite: code });
+  }
+
   let screen = null;
   function route() {
-    const wanted = store.get().identity ? "home" : "onboarding";
+    const state = store.get();
+    const wanted = state.session && !state.needsProfile ? "home" : "account";
     if (!screen || screen.name !== wanted) {
       if (screen) screen.destroy();
-      screen = wanted === "home" ? createHome(root, ctx) : createOnboarding(root, ctx);
+      screen = wanted === "home" ? createHome(root, ctx) : createAccount(root, ctx);
       window.scrollTo(0, 0);
       return;
     }
     screen.update();
   }
 
-  function warnIfOtherPact() {
-    const { identity } = store.get();
-    if (identity && joinCode && joinCode !== identity.code) {
-      toast("You're already in a pact. Leave it in Settings to join another.");
-    }
-  }
-
-  // After leaving (or losing) a pact, drop its invite from the address so the start screen shows.
+  // Once an invite is used or turned down, remember it and take it out of the address.
   store.subscribe((state, prev) => {
-    if (!prev.identity || state.identity) return;
-    history.replaceState(null, "", location.pathname + location.search);
-    joinCode = null;
+    if (!prev.pendingInvite || state.pendingInvite) return;
+    rememberHandledInvite(prev.pendingInvite);
+    if (parseJoinHash(location.hash) === prev.pendingInvite) {
+      history.replaceState(null, "", location.pathname + location.search);
+    }
   });
   store.subscribe(route);
-  window.addEventListener("hashchange", () => {
-    joinCode = parseJoinHash(location.hash);
-    warnIfOtherPact();
-    route();
+
+  // Another tab (or the installed app) logged in, logged out or renewed the login.
+  window.addEventListener("storage", (evt) => {
+    if (evt.key !== STORAGE_KEY_NAME) return;
+    const saved = readSavedSession();
+    const current = store.get().session;
+    if (!saved && current) sync.signOut(null);
+    else if (saved && !current) sync.adopt(saved);
+    else if (saved && current && saved.userId !== current.userId) sync.adopt(saved);
+    else if (saved && current && saved.refreshToken !== current.refreshToken) store.set({ session: saved });
   });
+  window.addEventListener("hashchange", () => noteInviteInAddress());
   // Coming back to the app: show the right date and pace at once, not at the next minute tick.
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) route();
@@ -110,8 +148,8 @@ function start() {
     route();
   });
 
+  noteInviteInAddress({ atStartup: true });
   route();
-  warnIfOtherPact();
   sync.start();
 }
 

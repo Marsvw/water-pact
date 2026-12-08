@@ -14,7 +14,7 @@ export function renderFeed({ list, empty, model, unit, memberId, onRemove }) {
     const mine = entry.memberId === memberId;
     const amount = fmtAmount(entry.ml, unit);
     return h("li", {},
-      h("span", { class: `dot ${mine ? "is-me" : "is-friend"}` }),
+      h("span", { class: `dot ${mine ? "is-me" : "is-friend"}`, "aria-hidden": "true" }),
       h("span", { class: "who", text: person ? displayName(person) : "Someone" }),
       h("span", { class: "amt", text: amount }),
       h("span", { class: "time", text: entry.pending ? "Saving…" : fmtTime(entry.at) }),
@@ -49,8 +49,8 @@ function dayCell(day, names) {
     "aria-label": `${when}: ${who.join(", ")}`,
   },
   h("span", { class: "day-num", text: String(date.getDate()) }),
-  h("span", { class: "bars" }, day.bars.map((bar) =>
-    h("span", { class: `bar${bar.met ? " is-met" : ""}` },
+  h("span", { class: "bars" }, day.bars.map((bar, i) =>
+    h("span", { class: `bar${bar.met ? " is-met" : ""}${i === 0 ? " is-me" : ""}` },
       h("span", { class: "bar-fill", style: `height: ${Math.round(bar.ratio * 100)}%` })))));
 }
 
@@ -62,21 +62,22 @@ export function renderHistory({ container, model }) {
     container.replaceChildren(h("p", { class: "hint", text: "Your history shows up here once the log loads." }));
     return;
   }
-  const tiles = model.people.map((p) => streakTile(p.streak, `${displayName(p)}${p.isMe ? "r" : "'s"} streak`));
-  if (model.teamStreak !== null) tiles.push(streakTile(model.teamStreak, "Team streak", true));
+  const tiles = model.people.map((p) => streakTile(p.streak, p.isMe ? "You" : p.name));
+  if (model.teamStreak !== null) tiles.unshift(streakTile(model.teamStreak, "Together", true));
 
   const weekdayHeads = model.weeks[0].map((day) =>
     h("span", { class: "weekday", text: keyToDate(day.key).toLocaleDateString([], { weekday: "narrow" }) }));
 
   const order = model.people.map(displayName);
   const legend = order.length > 1
-    ? `Bars in each day, left to right: ${order.join(", ")}. Green means the goal was hit.`
-    : "One bar per day. Green means the goal was hit.";
+    ? `Each day shows one bar per person: ${order.join(", ")}. A solid bar means the goal was hit.`
+    : "One bar per day. A solid bar means the goal was hit.";
   const streakNote = model.teamStreak === null
-    ? "A streak is days in a row with the goal hit."
-    : "A streak is days in a row with the goal hit. The team streak needs everyone on the same day.";
+    ? "Streaks count days in a row."
+    : "Streaks count days in a row; \u201CTogether\u201D needs everyone on the same day.";
 
   container.replaceChildren(
+    h("p", { class: "tiles-label", text: "Day streaks" }),
     h("div", { class: "tiles" }, tiles),
     h("div", { class: "calendar" }, weekdayHeads, model.weeks.flat().map((day) => dayCell(day, order))),
     h("p", { class: "hint", text: `${legend} ${streakNote}` }));

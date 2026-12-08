@@ -1,17 +1,19 @@
 // Local stand-in for hosting + Supabase: serves the app's files and answers
-// /rest/v1/rpc/* from an in-memory Postgres running the real schema.
+// /auth/v1/* (accounts) and /rest/v1/rpc/* from an in-memory Postgres running the real schema.
 // Start with: npm run dev   (data resets every time it restarts)
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { extname, join, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createDatabase, rpc } from "./pg.mjs";
+import { createFakeSupabase } from "./fake-supabase.mjs";
+import { createDatabase } from "./pg.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const PORT = Number(process.env.PORT) || 4173;
 const HOST = "127.0.0.1";
 const MAX_BODY_BYTES = 64 * 1024;
-const RPC_PREFIX = "/rest/v1/rpc/";
+const API_PREFIXES = ["/rest/v1/", "/auth/v1/"];
+const DEV_KEY = "dev-key";
 const TYPES = Object.freeze({
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
@@ -24,9 +26,9 @@ const TYPES = Object.freeze({
 });
 // Only the app itself is served; tests, tooling and dependencies stay private.
 const PUBLIC = [/^index\.html$/, /^styles\.css$/, /^sw\.js$/, /^manifest\.webmanifest$/, /^js\//, /^icons\//];
-const DEV_CONFIG = 'export const CONFIG = Object.freeze({ supabaseUrl: location.origin, supabaseKey: "dev-key" });\n';
+const DEV_CONFIG = `export const CONFIG = Object.freeze({ supabaseUrl: location.origin, supabaseKey: "${DEV_KEY}" });\n`;
 
-const db = await createDatabase();
+const supabase = createFakeSupabase(await createDatabase(), { anonKey: DEV_KEY });
 
 function send(res, status, type, body) {
   res.writeHead(status, { "Content-Type": type, "Cache-Control": "no-store" });
@@ -52,19 +54,15 @@ function readBody(req) {
   });
 }
 
-async function handleRpc(req, res, fn) {
-  let args;
-  try {
-    args = JSON.parse((await readBody(req)) || "{}");
-  } catch {
-    return sendJson(res, 400, { code: "PGRST102", message: "invalid body" });
+async function handleApi(req, res) {
+  const { status, body } = await supabase.handle({
+    method: req.method, path: req.url, headers: req.headers, body: await readBody(req),
+  });
+  if (body === null) {
+    res.writeHead(status, { "Cache-Control": "no-store" });
+    return res.end();
   }
-  try {
-    return sendJson(res, 200, await rpc(db, fn, args));
-  } catch (e) {
-    // Same shape Supabase returns when a function raises.
-    return sendJson(res, 400, { code: "P0001", message: String(e.message || "error") });
-  }
+  return sendJson(res, status, body);
 }
 
 async function handleFile(res, pathname) {
@@ -83,10 +81,7 @@ async function handleFile(res, pathname) {
 const server = createServer(async (req, res) => {
   try {
     const { pathname } = new URL(req.url, `http://${HOST}:${PORT}`);
-    if (pathname.startsWith(RPC_PREFIX)) {
-      if (req.method !== "POST") return send(res, 405, "text/plain; charset=utf-8", "Method not allowed");
-      return await handleRpc(req, res, pathname.slice(RPC_PREFIX.length));
-    }
+    if (API_PREFIXES.some((prefix) => pathname.startsWith(prefix))) return await handleApi(req, res);
     if (req.method !== "GET" && req.method !== "HEAD") return send(res, 405, "text/plain; charset=utf-8", "Method not allowed");
     return await handleFile(res, pathname);
   } catch {

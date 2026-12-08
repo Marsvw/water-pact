@@ -23,7 +23,7 @@ async function readMessage(response) {
  */
 export async function pingDatabase({ url, key, fetchImpl = fetch }) {
   if (!url || !key) throw new Error("pingDatabase needs the project URL and key");
-  const endpoint = `${url.replace(/\/+$/, "")}/rest/v1/rpc/wp_peek_pact`;
+  const endpoint = `${url.replace(/\/+$/, "")}/rest/v1/rpc/wp_peek_invite`;
   let response;
   let message;
   try {

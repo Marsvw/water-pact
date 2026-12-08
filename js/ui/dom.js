@@ -2,7 +2,11 @@
 import { fmtInput, parseAmount } from "../logic.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
-const TOAST_MS = 2800;
+const TOAST_MS = 3200;
+const COUNT_MS = 700;
+
+export const reducedMotion = () =>
+  typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 /**
  * Builds an element. Props: `class`, `text`, `on<Event>` handlers, `dataset`,
@@ -38,6 +42,64 @@ export function detectPlatform(nav = navigator, win = window) {
   const isIOS = !isAndroid && (/iPad|iPhone|iPod/.test(ua) || (nav.platform === "MacIntel" && nav.maxTouchPoints > 1));
   const isStandalone = win.matchMedia("(display-mode: standalone)").matches || nav.standalone === true;
   return Object.freeze({ isIOS, isAndroid, isMobile: isIOS || isAndroid, isStandalone });
+}
+
+// Where each counting number stands: the value it is heading to, the value on screen, and its frame.
+const counters = new WeakMap();
+
+/**
+ * Shows a number, counting up or down from the one already there.
+ * @param {HTMLElement} el
+ * @param {number} value
+ * @param {(value: number) => string} format
+ */
+export function countTo(el, value, format) {
+  const before = counters.get(el);
+  if (before && before.frame) cancelAnimationFrame(before.frame);
+  const from = before ? before.shown : null;
+  if (from === null || from === value || reducedMotion() || document.hidden) {
+    el.textContent = format(value);
+    counters.set(el, { shown: value, frame: 0 });
+    return;
+  }
+  const start = performance.now();
+  const step = (time) => {
+    const progress = Math.min(1, (time - start) / COUNT_MS);
+    const shown = from + (value - from) * (1 - (1 - progress) ** 3);
+    el.textContent = format(progress < 1 ? shown : value);
+    counters.set(el, { shown: progress < 1 ? shown : value, frame: progress < 1 ? requestAnimationFrame(step) : 0 });
+  };
+  counters.set(el, { shown: from, frame: requestAnimationFrame(step) });
+}
+
+/** A round badge with someone's initial. `tone` is "me" or "friend". */
+export function avatar(name, tone = "friend") {
+  const initial = [...String(name || "?").trim()][0] || "?";
+  return h("span", { class: `avatar is-${tone}`, "aria-hidden": "true", text: initial.toUpperCase() });
+}
+
+/** A short buzz on phones that support it, to confirm a tap that changed something. */
+export function buzz(ms = 12) {
+  try {
+    if (typeof navigator.vibrate === "function") navigator.vibrate(ms);
+  } catch {
+    // Not allowed here; the screen already shows the change.
+  }
+}
+
+/**
+ * Builds a bottom sheet with a title and a Close button, and opens it.
+ * @returns {{ dialog: HTMLDialogElement, close: () => void }}
+ */
+export function sheet({ title, id }, ...children) {
+  let dismiss = () => {};
+  const dialog = h("dialog", { class: "sheet", "aria-labelledby": id },
+    h("div", { class: "sheet-head" },
+      h("h2", { id, text: title }),
+      h("button", { type: "button", class: "text-btn", text: "Close", onClick: () => dismiss() })),
+    ...children);
+  dismiss = openSheet(dialog);
+  return { dialog, close: dismiss };
 }
 
 /**
@@ -139,6 +201,53 @@ export function switchAmountUnit(input, from, to) {
 }
 
 export const fmtTime = (ms) => new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+
+const DISARM_MS = 4000;
+/**
+ * Makes a button ask for a second tap before it does something that cannot be undone.
+ * The first tap changes its label; without a second tap soon after, it goes back.
+ * @param {HTMLButtonElement} button
+ * @param {string} armedText what the button says while waiting for the second tap
+ * @param {() => Promise<boolean>} run resolves true when it worked (the button then stays off)
+ */
+export function twoTap(button, armedText, run) {
+  const label = button.textContent;
+  let timer = 0;
+  const disarm = () => {
+    clearTimeout(timer);
+    timer = 0;
+    button.textContent = label;
+  };
+  button.addEventListener("click", async () => {
+    if (!timer) {
+      button.textContent = armedText;
+      timer = setTimeout(disarm, DISARM_MS);
+      return;
+    }
+    disarm();
+    button.disabled = true;
+    if (!(await run())) button.disabled = false;
+  });
+  return button;
+}
+
+/** A password field with a Show/Hide switch. */
+export function passwordField({ id, label, autocomplete }) {
+  const input = h("input", { id, type: "password", autocomplete, autocapitalize: "none", spellcheck: "false", maxlength: 72 });
+  const toggle = h("button", {
+    type: "button", class: "suffix-btn", text: "Show", "aria-label": "Show password",
+    onClick: () => {
+      const hidden = input.type === "password";
+      input.type = hidden ? "text" : "password";
+      toggle.textContent = hidden ? "Hide" : "Show";
+      toggle.setAttribute("aria-label", hidden ? "Hide password" : "Show password");
+    },
+  });
+  const wrap = h("div", { class: "field" },
+    h("label", { for: id, text: label }),
+    h("div", { class: "input-wrap" }, input, toggle));
+  return { wrap, input };
+}
 
 /** A labelled input with an optional unit suffix. Returns the wrapper and the input. */
 export function field({ id, label, type = "text", suffix = null, ...inputProps }) {

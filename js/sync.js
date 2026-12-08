@@ -1,7 +1,7 @@
 // Keeps this device and the shared database in step: fetches the pact,
 // queues changes made offline, and sends them when a connection is back.
 import { HISTORY_DAYS, RECENT_DAYS, deviceTimeZone, newId, shiftKey, zonedNow } from "./logic.js";
-import { applyOutbox } from "./model.js";
+import { applyOutbox, pactChangeNotice } from "./model.js";
 
 const POLL_MS = 20000;
 const MIN_EVENT_GAP_MS = 3000;
@@ -9,12 +9,13 @@ const MAX_ENTRIES_PER_DAY = 60;
 // How many times one queued change may hit a busy server before it is let go,
 // so a change the server can never take does not block everything behind it.
 const MAX_BUSY_TRIES = 8;
-const UNLINKED = "This device is no longer linked to the pact.";
+const LOGGED_OUT = "Please log in again.";
 
 const REFUSAL_TEXT = Object.freeze({
   wp_invalid: "That change couldn't be saved, so it was skipped.",
   wp_limit: "That's the most drinks one day can hold. Remove a few to add more.",
-  wp_full: "This pact is full.",
+  wp_full: "That pact is full (8 people).",
+  wp_not_found: "That invite doesn't work any more. Ask your friend for a new link.",
   busy: "The server is busy right now. Try again in a moment.",
   server: "Something went wrong on the server. Try again in a moment.",
   network: "You're offline. Try again when you're connected.",
@@ -22,9 +23,9 @@ const REFUSAL_TEXT = Object.freeze({
 export const refusalText = (code) => REFUSAL_TEXT[code] || REFUSAL_TEXT.server;
 
 /**
- * @param {{ api: object, store: object, notify: (message: string) => void }} deps
+ * @param {{ api: object, auth: object, store: object, notify: (message: string) => void }} deps
  */
-export function createSync({ api, store, notify }) {
+export function createSync({ api, auth, store, notify }) {
   let timer = 0;
   let lastTickAt = 0;
   let refreshRun = null;     // the fetch in progress, if any
@@ -34,10 +35,11 @@ export function createSync({ api, store, notify }) {
   let zonePushed = "";       // member and time zone already reported this session
   const busyTries = new Map(); // opId -> times the server was too busy for it
 
-  const identity = () => store.get().identity;
+  // Who is logged in. Compared by id, because the saved login is replaced every time it renews.
+  const user = () => (store.get().session ? store.get().session.userId : null);
   const me = () => {
-    const { pact, identity: id } = store.get();
-    return pact && id ? pact.members.find((m) => m.id === id.memberId) || null : null;
+    const { pact } = store.get();
+    return pact ? pact.members.find((m) => m.id === pact.me) || null : null;
   };
 
   /** Records how the connection is doing, without waking listeners when nothing changed. */
@@ -46,44 +48,45 @@ export function createSync({ api, store, notify }) {
     if (state.online !== online || state.trouble !== trouble) store.set({ online, trouble });
   }
 
-  /** Forget this device's membership, for example after leaving or being removed. */
+  /** Forget the login on this device. The account and its log stay on the server. */
   function signOut(notice = null) {
     busyTries.clear();
-    store.set({ identity: null, pact: null, outbox: [], notice });
+    store.set({ session: null, pact: null, outbox: [], needsProfile: false, notice });
   }
 
   /** A phone that travelled reports its new zone, so friends see the right "today" for it. */
-  function reportTimeZone(id, pact) {
+  function reportTimeZone(pact) {
     const tz = deviceTimeZone();
-    const mine = pact.members.find((m) => m.id === id.memberId);
-    const marker = `${id.memberId}|${tz}`;
+    const mine = pact.members.find((m) => m.id === pact.me);
+    const marker = `${pact.me}|${tz}`;
     if (!mine || mine.tz === tz || zonePushed === marker) return;
     zonePushed = marker; // once per session, so a refusal cannot loop
-    api.updateMember(id, { name: mine.name, goalMl: mine.goal_ml, tz })
+    api.updateMember({ name: mine.name, goalMl: mine.goal_ml, tz })
       .then(() => refresh({ force: true }), () => { /* not urgent; the next session tries again */ });
   }
 
   async function refreshOnce(force) {
-    const id = identity();
-    if (!id) return;
+    const uid = user();
+    if (!uid || store.get().needsProfile) return;
     const outboxAtStart = store.get().outbox;
     const todayKey = zonedNow(new Date(), deviceTimeZone()).key;
     const since = shiftKey(todayKey, -HISTORY_DAYS);
     const recentFrom = shiftKey(todayKey, -RECENT_DAYS);
     const prev = store.get().pact;
-    const sameWindow = prev && prev.recentFrom === recentFrom;
+    const reuse = !force && prev && prev.recentFrom === recentFrom;
 
     let data;
     try {
-      data = await api.getPact({ code: id.code, since, recentFrom, rev: !force && sameWindow ? prev.rev : null });
+      data = await api.getPact({ since, recentFrom, pactId: reuse ? prev.id : null, rev: reuse ? prev.rev : null });
     } catch (e) {
-      if (identity() !== id) return; // signed out or switched while waiting
-      if (e.code === "wp_not_found") signOut("That pact no longer exists.");
+      if (user() !== uid) return; // logged out or switched account while waiting
+      if (e.code === "wp_auth") signOut(LOGGED_OUT);
+      else if (e.code === "wp_no_profile") store.set({ needsProfile: true, pact: null, outbox: [] });
       else if (e.code === "network") setLink(false, false);
       else if (e.code === "busy") setLink(true, true);
       return;
     }
-    if (identity() !== id) return;
+    if (user() !== uid) return;
     // A change was queued or saved while this answer was on its way, so it may
     // be older than what the screen shows. Ask again rather than step backwards.
     if (store.get().outbox !== outboxAtStart) {
@@ -94,13 +97,11 @@ export function createSync({ api, store, notify }) {
       setLink(true, false);
       return;
     }
-    if (!data.members.some((m) => m.id === id.memberId)) {
-      signOut("You're no longer in that pact on this device.");
-      return;
-    }
     const { unchanged, ...pact } = data;
+    const notice = pactChangeNotice(store.get().pact, pact);
     store.set({ pact, online: true, trouble: false });
-    reportTimeZone(id, pact);
+    if (notice) notify(notice);
+    reportTimeZone(pact);
   }
 
   /**
@@ -123,9 +124,9 @@ export function createSync({ api, store, notify }) {
     return refreshRun;
   }
 
-  function send(op, id) {
-    if (op.type === "remove") return api.removeDrink(id, op.id);
-    return api.logDrink(id, { id: op.id, ml: op.ml, at: op.at, day: op.day });
+  function send(op) {
+    if (op.type === "remove") return api.removeDrink(op.id);
+    return api.logDrink({ id: op.id, ml: op.ml, at: op.at, day: op.day });
   }
 
   /**
@@ -138,7 +139,11 @@ export function createSync({ api, store, notify }) {
       return "wait";
     }
     if (error.code === "wp_auth") {
-      signOut(UNLINKED);
+      signOut(LOGGED_OUT);
+      return "stop";
+    }
+    if (error.code === "wp_no_profile") {
+      store.set({ needsProfile: true, pact: null, outbox: [] });
       return "stop";
     }
     if (error.code === "busy") {
@@ -157,23 +162,23 @@ export function createSync({ api, store, notify }) {
   async function flushOnce() {
     let settledAny = false;
     while (true) {
-      const id = identity();
+      const uid = user();
       const op = store.get().outbox[0];
-      if (!id || !op) break;
+      if (!uid || !op) break;
       let accepted = true;
       try {
-        await send(op, id);
+        await send(op);
       } catch (e) {
         const verdict = afterFailure(e, op);
         if (verdict !== "drop") break;
         accepted = false;
       }
-      if (identity() !== id) break;
+      if (user() !== uid) break;
       busyTries.delete(op.opId);
       const { outbox, pact } = store.get();
       // Fold an accepted change into the local copy so it doesn't flicker before the next fetch.
       const settled = accepted && pact
-        ? { ...pact, entries: applyOutbox(pact.entries, [op], id.memberId).map(({ pending, ...entry }) => entry) }
+        ? { ...pact, entries: applyOutbox(pact.entries, [op], pact.me).map(({ pending, ...entry }) => entry) }
         : pact;
       store.set({ outbox: outbox.filter((o) => o.opId !== op.opId), pact: settled, online: true, trouble: false });
       settledAny = true;
@@ -220,13 +225,12 @@ export function createSync({ api, store, notify }) {
 
   /** @returns {boolean} whether the drink was accepted locally */
   function logDrink(ml) {
-    const id = identity();
     const member = me();
-    if (!id || !member) return false;
+    if (!user() || !member) return false;
     const day = zonedNow(new Date(), deviceTimeZone()).key;
     const { pact, outbox } = store.get();
-    const todays = applyOutbox(pact.entries, outbox, id.memberId)
-      .filter((e) => e.member_id === id.memberId && e.day === day);
+    const todays = applyOutbox(pact.entries, outbox, member.id)
+      .filter((e) => e.member_id === member.id && e.day === day);
     if (todays.length >= MAX_ENTRIES_PER_DAY) {
       notify(REFUSAL_TEXT.wp_limit);
       return false;
@@ -239,22 +243,22 @@ export function createSync({ api, store, notify }) {
   }
 
   function removeDrink(drinkId) {
-    if (!identity()) return;
+    if (!user()) return;
     enqueue({ opId: newId(), type: "remove", id: drinkId });
   }
 
   /**
    * Runs a change that needs the server now (it is not queued).
-   * @returns {Promise<{ ok: true } | { ok: false, message: string }>}
+   * @returns {Promise<{ ok: true } | { ok: false, code: string, message: string }>}
    */
   async function direct(action) {
-    const id = identity();
-    if (!id) return { ok: false, message: UNLINKED };
+    const uid = user();
+    if (!uid) return { ok: false, code: "wp_auth", message: LOGGED_OUT };
     try {
-      await action(id);
+      await action();
     } catch (e) {
-      if (e.code === "wp_auth") signOut(UNLINKED);
-      return { ok: false, message: e.code === "wp_auth" ? UNLINKED : refusalText(e.code) };
+      if (e.code === "wp_auth" && user() === uid) signOut(LOGGED_OUT);
+      return { ok: false, code: e.code, message: e.code === "wp_auth" ? LOGGED_OUT : refusalText(e.code) };
     }
     await refresh({ force: true });
     return { ok: true };
@@ -268,30 +272,67 @@ export function createSync({ api, store, notify }) {
   }
 
   const saveProfile = ({ name, goalMl }) =>
-    direct((id) => api.updateMember(id, { name, goalMl, tz: deviceTimeZone() }));
-  const sendNudge = (toMemberId) => directOrNotify((id) => api.sendNudge(id, toMemberId));
-  const clearNudge = () => directOrNotify((id) => api.clearNudge(id));
+    direct(() => api.updateMember({ name, goalMl, tz: deviceTimeZone() }));
+  const sendNudge = (toMemberId) => directOrNotify(() => api.sendNudge(toMemberId));
+  const clearNudge = () => directOrNotify(() => api.clearNudge());
+  const removeMember = (memberId) => directOrNotify(() => api.removeMember(memberId));
+  const leavePact = () => directOrNotify(() => api.leave());
 
-  async function leave() {
-    const id = identity();
-    if (!id) return false;
+  /** Gives a new account its name and goal, which also creates its own pact. */
+  async function setUpProfile({ name, goalMl }) {
+    const uid = user();
+    if (!uid) return { ok: false, code: "wp_auth", message: LOGGED_OUT };
     try {
-      await api.leavePact(id);
+      await api.setup({ name, goalMl, tz: deviceTimeZone() });
     } catch (e) {
-      if (e.code !== "wp_auth") {
-        notify(refusalText(e.code));
-        return false;
-      }
+      if (e.code === "wp_auth" && user() === uid) signOut(LOGGED_OUT);
+      return { ok: false, code: e.code, message: e.code === "wp_auth" ? LOGGED_OUT : refusalText(e.code) };
     }
-    signOut(null);
-    return true;
+    if (user() !== uid) return { ok: false, code: "wp_auth", message: LOGGED_OUT };
+    store.set({ needsProfile: false });
+    await refresh({ force: true });
+    return { ok: true };
   }
 
-  /** Start using an identity on this device (after creating, joining or linking). */
-  function adopt(newIdentity) {
+  /**
+   * Moves into a friend's pact using their invite. The invite is forgotten once it has
+   * been used or has turned out to be dead; a failure worth retrying keeps it.
+   */
+  async function joinFriend(code) {
+    const result = await direct(() => api.join(code));
+    const settled = result.ok || ["wp_not_found", "wp_full", "wp_invalid"].includes(result.code);
+    if (settled && store.get().pendingInvite === code) store.set({ pendingInvite: null });
+    return result;
+  }
+
+  /** Start using a login on this device. A brand-new account goes straight to picking a name and goal. */
+  function adopt(session, { isNew = false } = {}) {
     busyTries.clear();
-    store.set({ identity: newIdentity, pact: null, outbox: [], notice: null });
-    return refresh({ force: true });
+    zonePushed = "";
+    store.set({ session, pact: null, outbox: [], needsProfile: isNew, notice: null });
+    return isNew ? Promise.resolve() : refresh({ force: true });
+  }
+
+  async function logOut() {
+    const { session } = store.get();
+    signOut(null);
+    if (session) await auth.signOut(session.accessToken);
+  }
+
+  /** Deletes the account and its log on the server, then forgets the login here. */
+  async function deleteAccount() {
+    const uid = user();
+    if (!uid) return { ok: false, code: "wp_auth", message: LOGGED_OUT };
+    try {
+      await api.deleteAccount();
+    } catch (e) {
+      // The login was over before the request got through, so nothing was deleted:
+      // say so, and let them log in and try again.
+      if (e.code === "wp_auth" && user() === uid) signOut(LOGGED_OUT);
+      return { ok: false, code: e.code, message: e.code === "wp_auth" ? LOGGED_OUT : refusalText(e.code) };
+    }
+    if (user() === uid) signOut("Your account and log were deleted.");
+    return { ok: true };
   }
 
   function start() {
@@ -310,7 +351,8 @@ export function createSync({ api, store, notify }) {
   }
 
   return Object.freeze({
-    start, stop, refresh, flush, adopt, signOut,
-    logDrink, removeDrink, saveProfile, sendNudge, clearNudge, leave,
+    start, stop, refresh, flush, adopt, signOut, logOut, deleteAccount,
+    setUpProfile, joinFriend, leavePact, removeMember,
+    logDrink, removeDrink, saveProfile, sendNudge, clearNudge,
   });
 }

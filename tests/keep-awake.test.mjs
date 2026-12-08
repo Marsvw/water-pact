@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { PING_CODE, pingDatabase } from "../scripts/keep-awake.mjs";
+import { createDatabase } from "../dev/pg.mjs";
+import { createFakeSupabase } from "../dev/fake-supabase.mjs";
 
 const URL = "https://example.supabase.co";
 const KEY = "sb_publishable_test";
@@ -16,7 +18,7 @@ test("pingDatabase asks the database to look up a code that never exists", async
   const calls = [];
   await pingDatabase({ url: `${URL}/`, key: KEY, fetchImpl: fakeFetch(400, { message: "wp_not_found" }, calls) });
   assert.equal(calls.length, 1);
-  assert.equal(calls[0].url, `${URL}/rest/v1/rpc/wp_peek_pact`);
+  assert.equal(calls[0].url, `${URL}/rest/v1/rpc/wp_peek_invite`);
   assert.equal(calls[0].init.method, "POST");
   assert.equal(calls[0].init.headers.apikey, KEY);
   assert.deepEqual(JSON.parse(calls[0].init.body), { p_code: PING_CODE });
@@ -64,4 +66,10 @@ test("pingDatabase reports an answer cut off part-way instead of throwing", asyn
 test("pingDatabase refuses to run without a URL or key", async () => {
   await assert.rejects(pingDatabase({ url: "", key: KEY, fetchImpl: fakeFetch(200, {}) }), /URL and key/);
   await assert.rejects(pingDatabase({ url: URL, key: "", fetchImpl: fakeFetch(200, {}) }), /URL and key/);
+});
+
+test("the ping is accepted by the real schema without a login", async () => {
+  const supabase = createFakeSupabase(await createDatabase(), { anonKey: KEY });
+  const result = await pingDatabase({ url: URL, key: KEY, fetchImpl: supabase.fetch });
+  assert.deepEqual(result, { ok: true, status: 400 });
 });

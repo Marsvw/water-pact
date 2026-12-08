@@ -1,8 +1,7 @@
-// Talks to the shared database through its wp_* functions (Supabase REST).
-// Every answer is checked before the app uses it.
+// Talks to the shared database through its wp_* functions (Supabase REST), as the
+// logged-in person. Every answer is checked before the app uses it.
 
 /**
- * @typedef {{ code: string, memberId: string, key: string }} Identity
  * @typedef {{ id: string, ml: number, at: string, day: string }} Drink
  */
 
@@ -12,6 +11,7 @@
  *   "busy"     the server answered but cannot take it right now; keep and retry
  *   "server"   an answer the app does not understand; do not retry
  *   "wp_*"     the database refused, for the stated reason; do not retry
+ *              (wp_auth: the login no longer works; wp_no_profile: no name and goal yet)
  */
 export class ApiError extends Error {
   constructor(code, detail = "") {
@@ -22,19 +22,14 @@ export class ApiError extends Error {
   }
 }
 
-const REFUSALS = new Set(["wp_auth", "wp_not_found", "wp_full", "wp_invalid", "wp_limit"]);
+const REFUSALS = new Set(["wp_auth", "wp_no_profile", "wp_not_found", "wp_full", "wp_invalid", "wp_limit"]);
 const RETRY_LATER_STATUS = new Set([408, 425, 429]);
 const DEFAULT_TIMEOUT_MS = 12000;
+// A token this close to running out is renewed before use.
+const EXPIRY_MARGIN_MS = 60 * 1000;
 
 const isText = (v) => typeof v === "string" && v.length > 0;
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
-
-function toIdentity(body) {
-  if (!isObject(body) || !isText(body.code) || !isText(body.member_id) || !isText(body.member_key)) {
-    throw new ApiError("server");
-  }
-  return { code: body.code, memberId: body.member_id, key: body.member_key };
-}
 
 function toMember(m) {
   if (!isObject(m) || !isText(m.id) || !isText(m.name) || !Number.isFinite(m.goal_ml)) return null;
@@ -63,12 +58,16 @@ function toEntry(e) {
 const keep = (list, convert) => (Array.isArray(list) ? list.map(convert).filter(Boolean) : []);
 
 function toPact(body) {
-  if (!isObject(body) || !Number.isFinite(body.rev)) throw new ApiError("server");
-  if (body.unchanged === true) return { unchanged: true, rev: body.rev };
-  if (!isText(body.since) || !isText(body.recent_from)) throw new ApiError("server");
+  if (!isObject(body) || !isText(body.pact_id) || !Number.isFinite(body.rev)) throw new ApiError("server");
+  if (body.unchanged === true) return { unchanged: true, id: body.pact_id, rev: body.rev };
+  const ok = isText(body.me) && isText(body.invite_code) && isText(body.since) && isText(body.recent_from);
+  if (!ok) throw new ApiError("server");
   return {
     unchanged: false,
+    id: body.pact_id,
     rev: body.rev,
+    me: body.me,
+    inviteCode: body.invite_code,
     since: body.since,
     recentFrom: body.recent_from,
     members: keep(body.members, toMember),
@@ -77,39 +76,81 @@ function toPact(body) {
   };
 }
 
-function toNames(body) {
+function toInvite(body) {
   if (!isObject(body) || !Array.isArray(body.names)) throw new ApiError("server");
-  return { names: body.names.filter(isText) };
-}
-
-function toLinkCode(body) {
-  if (!isObject(body) || !isText(body.link_code) || !Number.isFinite(Date.parse(body.expires_at))) {
-    throw new ApiError("server");
-  }
-  return { linkCode: body.link_code, expiresAt: Date.parse(body.expires_at) };
+  return { names: body.names.filter(isText), full: body.full === true, joined: body.joined === true };
 }
 
 /**
- * @param {{ url: string, key: string, fetchImpl?: typeof fetch, timeoutMs?: number }} options
+ * @param {{
+ *   url: string, key: string,
+ *   auth: { refresh: (refreshToken: string) => Promise<object> },
+ *   getSession: () => object|null, setSession: (session: object) => void,
+ *   fetchImpl?: typeof fetch, timeoutMs?: number, now?: () => number,
+ * }} options
+ *   getSession and setSession read and replace the saved login; the client renews it when it runs out.
  */
-export function createApi({ url, key, fetchImpl, timeoutMs = DEFAULT_TIMEOUT_MS }) {
+export function createApi({ url, key, auth, getSession, setSession, fetchImpl, timeoutMs = DEFAULT_TIMEOUT_MS, now = Date.now }) {
   const doFetch = fetchImpl ?? ((...args) => globalThis.fetch(...args));
   const endpoint = `${url.replace(/\/+$/, "")}/rest/v1/rpc/`;
-  const headers = { apikey: key, Authorization: `Bearer ${key}`, "Content-Type": "application/json" };
+  let renewing = null; // the renewal in progress, shared by every call waiting on it
 
-  async function rpc(fn, args) {
+  async function renewOnce(session) {
+    try {
+      const next = await auth.refresh(session.refreshToken);
+      const current = getSession();
+      // Logged out or switched account while waiting: leave the saved login alone.
+      if (current && current.userId === session.userId) setSession(next);
+      return next;
+    } catch (e) {
+      const current = getSession();
+      // Another tab renewed first and used the token up: its newer login is already saved.
+      if (e.code === "expired" && current && current.userId === session.userId
+          && current.refreshToken !== session.refreshToken) return current;
+      if (e.code === "expired") throw new ApiError("wp_auth");
+      throw new ApiError(e.code === "network" ? "network" : "busy");
+    }
+  }
+
+  function renew(session) {
+    if (!renewing) renewing = renewOnce(session).finally(() => { renewing = null; });
+    return renewing;
+  }
+
+  async function bearer() {
+    const session = getSession();
+    if (!session) throw new ApiError("wp_auth");
+    if (session.expiresAt - now() > EXPIRY_MARGIN_MS) return session.accessToken;
+    return (await renew(session)).accessToken;
+  }
+
+  async function request(fn, args, token) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
-    let res;
     try {
-      res = await doFetch(endpoint + fn, {
-        method: "POST", headers, body: JSON.stringify(args), signal: controller.signal,
+      return await doFetch(endpoint + fn, {
+        method: "POST",
+        headers: { apikey: key, Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify(args),
+        signal: controller.signal,
       });
     } catch {
       throw new ApiError("network");
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /** @param {{ signedIn?: boolean }} [options] signedIn false calls with no login (the invite peek) */
+  async function rpc(fn, args, { signedIn = true } = {}) {
+    let res = await request(fn, args, signedIn ? await bearer() : key);
+    if (res.status === 401 && signedIn) {
+      // The server says the token ran out before the clock here did. Renew once and retry.
+      const session = getSession();
+      if (!session) throw new ApiError("wp_auth");
+      res = await request(fn, args, (await renew(session)).accessToken);
+    }
+    if (res.status === 401 || res.status === 403) throw new ApiError("wp_auth");
 
     let body = null;
     try {
@@ -125,42 +166,38 @@ export function createApi({ url, key, fetchImpl, timeoutMs = DEFAULT_TIMEOUT_MS 
     throw new ApiError(retryLater ? "busy" : "server", message);
   }
 
-  const auth = (identity) => ({ p_member_id: identity.memberId, p_key: identity.key });
-
   return Object.freeze({
-    /** @returns {Promise<Identity>} */
-    createPact: async ({ name, goalMl, tz }) =>
-      toIdentity(await rpc("wp_create_pact", { p_name: name, p_goal_ml: goalMl, p_tz: tz })),
+    /** Gives a new account its name, goal and a pact of its own. */
+    setup: ({ name, goalMl, tz }) => rpc("wp_setup", { p_name: name, p_goal_ml: goalMl, p_tz: tz }),
 
-    /** @returns {Promise<Identity>} */
-    joinPact: async ({ code, name, goalMl, tz }) =>
-      toIdentity(await rpc("wp_join_pact", { p_code: code, p_name: name, p_goal_ml: goalMl, p_tz: tz })),
+    getPact: async ({ since, recentFrom, pactId, rev }) =>
+      toPact(await rpc("wp_get_pact", {
+        p_since: since, p_recent_from: recentFrom, p_pact: pactId ?? null, p_rev: rev ?? null,
+      })),
 
-    /** @returns {Promise<{ names: string[] }>} */
-    peekPact: async (code) => toNames(await rpc("wp_peek_pact", { p_code: code })),
+    /** @returns {Promise<{ names: string[], full: boolean, joined: boolean }>} */
+    peekInvite: async (code) =>
+      toInvite(await rpc("wp_peek_invite", { p_code: code }, { signedIn: Boolean(getSession()) })),
 
-    getPact: async ({ code, since, recentFrom, rev }) =>
-      toPact(await rpc("wp_get_pact", { p_code: code, p_since: since, p_recent_from: recentFrom, p_rev: rev ?? null })),
+    join: (code) => rpc("wp_join", { p_code: code }),
 
-    /** @param {Identity} identity @param {Drink} drink */
-    logDrink: (identity, drink) =>
-      rpc("wp_log_drink", { ...auth(identity), p_id: drink.id, p_ml: drink.ml, p_at: drink.at, p_day: drink.day }),
+    leave: () => rpc("wp_leave", {}),
 
-    removeDrink: (identity, id) => rpc("wp_remove_drink", { ...auth(identity), p_id: id }),
+    removeMember: (memberId) => rpc("wp_remove_member", { p_member: memberId }),
 
-    updateMember: (identity, { name, goalMl, tz }) =>
-      rpc("wp_update_member", { ...auth(identity), p_name: name, p_goal_ml: goalMl, p_tz: tz }),
+    /** @param {Drink} drink */
+    logDrink: (drink) =>
+      rpc("wp_log_drink", { p_id: drink.id, p_ml: drink.ml, p_at: drink.at, p_day: drink.day }),
 
-    sendNudge: (identity, toMemberId) => rpc("wp_send_nudge", { ...auth(identity), p_to: toMemberId }),
+    removeDrink: (id) => rpc("wp_remove_drink", { p_id: id }),
 
-    clearNudge: (identity) => rpc("wp_clear_nudge", auth(identity)),
+    updateMember: ({ name, goalMl, tz }) =>
+      rpc("wp_update_member", { p_name: name, p_goal_ml: goalMl, p_tz: tz }),
 
-    leavePact: (identity) => rpc("wp_leave_pact", auth(identity)),
+    sendNudge: (toMemberId) => rpc("wp_send_nudge", { p_to: toMemberId }),
 
-    createLinkCode: async (identity) => toLinkCode(await rpc("wp_create_link_code", auth(identity))),
+    clearNudge: () => rpc("wp_clear_nudge", {}),
 
-    /** @returns {Promise<Identity>} */
-    redeemLinkCode: async (linkCode) =>
-      toIdentity(await rpc("wp_redeem_link_code", { p_link_code: linkCode })),
+    deleteAccount: () => rpc("wp_delete_account", {}),
   });
 }

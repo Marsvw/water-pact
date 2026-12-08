@@ -18,6 +18,35 @@ export function applyOutbox(entries, outbox, memberId) {
   }, [...entries]);
 }
 
+/** "Sam", "Sam and Alex", "Sam, Alex and Jo". */
+export function listNames(names) {
+  if (names.length <= 1) return names.join("");
+  return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
+/**
+ * What to tell someone when the people in their pact changed between two fetches,
+ * or null when nothing worth saying happened.
+ */
+export function pactChangeNotice(prev, next) {
+  if (!prev || !next || prev.me !== next.me) return null;
+  const before = new Map(prev.members.map((m) => [m.id, m.name]));
+  const after = new Map(next.members.map((m) => [m.id, m.name]));
+  const others = [...after].filter(([id]) => id !== next.me).map(([, name]) => name);
+  if (prev.id !== next.id) {
+    // This person moved: they joined a friend, stepped out, or were taken out.
+    return others.length
+      ? `You're now in a pact with ${listNames(others)}.`
+      : "You're on your own now. Your log came with you.";
+  }
+  const joined = [...after].filter(([id]) => id !== next.me && !before.has(id)).map(([, name]) => name);
+  const left = [...before].filter(([id]) => id !== prev.me && !after.has(id)).map(([, name]) => name);
+  if (joined.length) return `${listNames(joined)} joined your pact.`;
+  // True whether they stepped out or someone took them out.
+  if (left.length) return `${listNames(left)} ${left.length > 1 ? "are" : "is"} no longer in the pact.`;
+  return null;
+}
+
 function indexDays(days) {
   return new Map(days.map((d) => [`${d.member_id}|${d.day}`, d]));
 }

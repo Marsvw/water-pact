@@ -6,54 +6,57 @@ import { readFile } from "node:fs/promises";
 
 const SCHEMA_URL = new URL("../supabase/schema.sql", import.meta.url);
 
-// Supabase ships these roles; a bare Postgres does not.
-const SUPABASE_ROLES = "create role anon nologin; create role authenticated nologin;";
+// Supabase ships these roles, the auth schema and auth.uid(); a bare Postgres does not.
+// auth.uid() reads the signed-in user the same way Supabase's does.
+const SUPABASE_STANDIN = `
+  create role anon nologin;
+  create role authenticated nologin;
+  create schema auth;
+  create table auth.users (
+    id uuid primary key default gen_random_uuid(),
+    email text not null unique,
+    password_hash text not null,
+    created_at timestamptz not null default now()
+  );
+  create function auth.uid() returns uuid language sql stable as $$
+    select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid
+  $$;
+  grant usage on schema auth to anon, authenticated;
+`;
 
 const FUNCTION_NAME = /^wp_[a-z_]+$/;
 const ARG_NAME = /^p_[a-z_]+$/;
+const UUID = /^[0-9a-f-]{36}$/i;
 
-export async function createDatabase() {
+/** @param {{ schemaSql?: string }} [options] schemaSql replaces the schema file, for upgrade tests */
+export async function createDatabase({ schemaSql } = {}) {
   const db = new PGlite();
-  await db.exec(SUPABASE_ROLES);
-  await db.exec(await readFile(SCHEMA_URL, "utf8"));
-  // Everything after setup runs as the public API role, like a phone would.
-  await db.exec("set role anon");
+  await db.exec(SUPABASE_STANDIN);
+  await db.exec(schemaSql ?? await readFile(SCHEMA_URL, "utf8"));
   return db;
 }
 
-/** Calls a wp_* function the way the Supabase REST API does: named arguments in, JSON out. */
-export async function rpc(db, fn, args = {}) {
+/**
+ * Calls a wp_* function the way the Supabase REST API does: named arguments in, JSON out,
+ * as the signed-in user (role "authenticated") or as nobody (role "anon").
+ * @param {string|null} [userId] the signed-in user's id, or null for a call with no login
+ */
+export async function rpc(db, fn, args = {}, userId = null) {
   const names = Object.keys(args);
-  if (!FUNCTION_NAME.test(fn) || !names.every((n) => ARG_NAME.test(n))) {
+  if (!FUNCTION_NAME.test(fn) || !names.every((n) => ARG_NAME.test(n)) || (userId !== null && !UUID.test(userId))) {
     throw Object.assign(new Error("wp_invalid"), { code: "P0001" });
   }
   const list = names.map((n, i) => `${n} => $${i + 1}`).join(", ");
-  const res = await db.query(`select public.${fn}(${list}) as result`, names.map((n) => args[n]));
-  return res.rows[0].result;
+  // One transaction per call: the role and the user apply to this call only.
+  return db.transaction(async (tx) => {
+    await tx.query("select set_config('request.jwt.claim.sub', $1, true)", [userId ?? ""]);
+    await tx.exec(`set local role ${userId ? "authenticated" : "anon"}`);
+    const res = await tx.query(`select public.${fn}(${list}) as result`, names.map((n) => args[n]));
+    return res.rows[0].result;
+  });
 }
 
-/** Runs a query as the database owner, for assertions the public role cannot make. */
-export async function asOwner(db, sql, params = []) {
-  await db.exec("reset role");
-  try {
-    return await db.query(sql, params);
-  } finally {
-    await db.exec("set role anon");
-  }
-}
-
-/**
- * A fetch stand-in that answers like the Supabase REST API, backed by this database.
- * Lets the app's own client code run against the real schema without a network.
- */
-export function databaseFetch(db) {
-  const respond = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
-  return async (url, init) => {
-    const fn = new URL(url).pathname.split("/").pop();
-    try {
-      return respond(200, await rpc(db, fn, JSON.parse(init.body)));
-    } catch (e) {
-      return respond(400, { code: "P0001", message: e.message });
-    }
-  };
+/** Runs a query as the database owner, for setup and for assertions the API roles cannot make. */
+export function asOwner(db, sql, params = []) {
+  return db.query(sql, params);
 }

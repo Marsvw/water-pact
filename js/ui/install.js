@@ -1,5 +1,5 @@
 // "Add to home screen" instructions, worded for the phone in hand.
-import { h, svg, toast } from "./dom.js";
+import { h, sheet, svg, toast } from "./dom.js";
 import { glassIcon } from "./vessel.js";
 
 function shareGlyph() {
@@ -9,7 +9,7 @@ function shareGlyph() {
 }
 
 export function brandMark() {
-  return h("div", { class: "brand" }, glassIcon(560), h("span", { text: "Water Pact" }));
+  return h("div", { class: "brand" }, glassIcon(), h("span", { text: "Water Pact" }));
 }
 
 /**
@@ -54,4 +54,12 @@ export function installSteps({ platform, installPrompt, afterInstallNote = "" })
       "Tap “Install app” or “Add to Home screen”.",
       lastStep,
     ]));
+}
+
+/** Opens the install steps in a sheet. On iPhones the installed app starts logged out. */
+export function openInstall({ platform, installPrompt }) {
+  const note = platform.isIOS ? "Log in there with the same email and password." : "";
+  sheet({ title: "Install Water Pact", id: "install-sheet-title" },
+    h("p", { class: "sheet-lede", text: "One tap to open, full screen, its own icon." }),
+    installSteps({ platform, installPrompt, afterInstallNote: note }));
 }

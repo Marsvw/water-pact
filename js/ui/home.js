@@ -1,28 +1,30 @@
-// The main screen: both glasses, the pour panel, the shared log and history.
-import {
-  LIMITS, ML_PER_OZ, deviceTimeZone, fmtAmount, fmtNumber, formatCode, parseAmount,
-} from "../logic.js";
+// The main screen: everyone's glass, adding water, today's log and the last four weeks.
+import { LIMITS, ML_PER_OZ, deviceTimeZone, fmtAmount, fmtNumber, parseAmount } from "../logic.js";
 import { buildModel, statusLabel, summaryText } from "../model.js";
-import { closeSheets, field, fmtTime, h, openSheet, shareLink, svg, toast } from "./dom.js";
+import { avatar, buzz, closeSheets, countTo, field, fmtTime, h, svg, toast } from "./dom.js";
 import { renderFeed, renderHistory } from "./history.js";
-import { installSteps } from "./install.js";
+import { openInstall } from "./install.js";
+import { openPact, promptInvite, shareInvite } from "./pact.js";
 import { openSettings } from "./settings.js";
-import { createVessel, glassIcon } from "./vessel.js";
+import { createVessel } from "./vessel.js";
 
 const NUDGE_TTL_MS = 18 * 3600 * 1000;
 const CLOCK_MS = 60 * 1000;
-const CELEBRATE_MS = 1800;
+const CELEBRATE_MS = 2400;
 const RENDER_FALLBACK_MS = 250;
-const DEFAULT_GOAL_ML = 2000;
 
-function settingsIcon() {
-  // Three sliders: reads as "adjust" at a glance.
-  return svg("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" }, [
-    svg("path", { d: "M4 7h9M17 7h3M4 12h3M11 12h9M4 17h11M19 17h1" }),
-    svg("circle", { cx: 15, cy: 7, r: 2 }),
-    svg("circle", { cx: 9, cy: 12, r: 2 }),
-    svg("circle", { cx: 17, cy: 17, r: 2 }),
-  ]);
+const icon = (d) => svg("svg", { class: "icon", viewBox: "0 0 24 24", "aria-hidden": "true" }, [svg("path", { d })]);
+const chevronIcon = () => icon("M9 6l6 6-6 6");
+const plusIcon = () => icon("M12 5v14M5 12h14");
+
+/** "You & Sam", "You, Sam & Alex", "You & 3 friends": the pact in a few words. */
+function pactTitle(people) {
+  const others = people.filter((p) => !p.isMe).map((p) => p.name);
+  const amp = () => h("em", { text: "&" });
+  if (others.length === 0) return ["Your water"];
+  if (others.length === 1) return ["You ", amp(), ` ${others[0]}`];
+  if (others.length === 2) return [`You, ${others[0]} `, amp(), ` ${others[1]}`];
+  return ["You ", amp(), ` ${others.length} friends`];
 }
 
 /**
@@ -31,84 +33,112 @@ function settingsIcon() {
  */
 export function createHome(root, ctx) {
   const { store, sync, platform } = ctx;
-  const cards = new Map();      // member id or placeholder key -> card parts
+  const cards = new Map();      // member id -> card parts
   const metBefore = new Map();  // member id -> whether their goal was met at the last draw
+  let titleKey = "";
   let presetKey = "";
   let feedKey = "";
   let historyKey = "";
+  let promptedFor = null;       // the invite already asked about this session
   let queued = false;
   let destroyed = false;
 
   // ----- skeleton (built once, then updated in place) -----
   const dateLabel = h("p", { class: "eyebrow" });
+  const titleText = h("span", { class: "pact-names", text: "Water Pact" });
+  const titleButton = h("button", { type: "button", class: "pact-title", onClick: () => openPact(ctx) }, titleText, chevronIcon());
+  const meButton = h("button", { type: "button", class: "avatar-btn", "aria-label": "Settings", onClick: () => openSettings(ctx) });
   const summary = h("p", { class: "summary" });
   const syncNote = h("p", { class: "sync-note", role: "status", hidden: true });
   const nudgeText = h("p");
   const nudgeBanner = h("div", { class: "banner", hidden: true }, nudgeText,
-    h("button", { type: "button", text: "Got it", onClick: () => sync.clearNudge() }));
-  const tanks = h("section", { class: "tanks", "aria-label": "Today's progress" });
-  const quick = h("div", { class: "quick" });
+    h("button", { type: "button", class: "chip-btn", text: "Got it", onClick: () => sync.clearNudge() }));
+  const glasses = h("section", { class: "glasses", "aria-label": "Today's progress" });
+  const spoken = h("p", { class: "sr-only", role: "status" });
+
+  const presets = h("div", { class: "presets" });
   const undoBtn = h("button", { type: "button", class: "text-btn", text: "Undo last", disabled: true, onClick: undoLast });
   const custom = field({ id: "custom-amount", label: "Another amount", type: "number", inputmode: "decimal", step: "any", suffix: "ml" });
   const customError = h("p", { class: "error", role: "alert", hidden: true });
-  const customForm = h("form", { class: "field-form", novalidate: true, onSubmit: submitCustom },
+  const customForm = h("form", { id: "custom-form", class: "custom-form", novalidate: true, hidden: true, onSubmit: submitCustom },
     h("div", { class: "row" }, custom.wrap, h("button", { type: "submit", class: "solid-btn", text: "Add" })),
     customError);
+  const moreBtn = h("button", {
+    type: "button", class: "preset is-more", "aria-label": "Another amount", "aria-expanded": "false", "aria-controls": "custom-form",
+    onClick: () => {
+      customForm.hidden = !customForm.hidden;
+      moreBtn.setAttribute("aria-expanded", String(!customForm.hidden));
+      if (!customForm.hidden) custom.input.focus();
+    },
+  }, plusIcon());
 
-  const inviteCode = h("strong", { class: "code" });
   const inviteLink = h("input", { class: "link-out", type: "text", readOnly: true, hidden: true, "aria-label": "Invite link" });
-  const inviteCard = h("section", { class: "card", hidden: true, "aria-labelledby": "invite-title" },
-    h("h2", { id: "invite-title", text: "Invite your friend" }),
-    h("p", { text: "Send them this link. They install the app, pick a goal, and their glass shows up next to yours." }),
-    h("div", { class: "code-box" }, h("span", { class: "code-label", text: "Invite code" }), inviteCode),
-    h("button", { type: "button", class: "solid-btn", text: "Share invite link", onClick: shareInvite }),
-    inviteLink);
+  const inviteCard = h("article", { class: "glass-card is-invite", "aria-labelledby": "invite-title" },
+    h("span", { class: "invite-badge", "aria-hidden": "true" }, plusIcon()),
+    h("h3", { id: "invite-title", text: "Add your friend" }),
+    h("p", { text: "Send your link. Their glass shows up here." }),
+    h("button", {
+      type: "button", class: "solid-btn is-small", text: "Share invite",
+      onClick: async () => {
+        const url = await shareInvite(ctx);
+        if (!url) return;
+        inviteLink.value = url;
+        inviteLink.hidden = false;
+        inviteLink.select();
+        toast("Copy the link and send it");
+      },
+    }),
+    inviteLink,
+    h("button", { type: "button", class: "text-btn", text: "Have their code?", onClick: () => openPact(ctx) }));
+  const loadingCards = [0, 1].map(() => h("article", { class: "glass-card is-loading", "aria-hidden": "true" }));
 
-  const installCard = h("section", { class: "card is-quiet", hidden: true, "aria-labelledby": "install-title" },
-    h("h2", { id: "install-title", text: "Put it on your home screen" }),
-    h("p", { text: "Water Pact works best installed: one tap to open, full screen, its own icon." }),
-    h("button", { type: "button", class: "ghost-btn", text: "Show me how", onClick: openInstallDialog }));
+  const installCard = h("section", { class: "quiet-card", hidden: true, "aria-labelledby": "install-title" },
+    h("div", {},
+      h("h2", { id: "install-title", text: "Put it on your home screen" }),
+      h("p", { text: "One tap to open, full screen, its own icon." })),
+    h("button", { type: "button", class: "ghost-btn is-small", text: "Show me how", onClick: () => openInstall(ctx) }));
 
   const feedList = h("ol", { class: "feed" });
-  const feedEmpty = h("p", { class: "feed-empty", text: "No drinks logged yet today. Tap a glass above to log your first one." });
+  const feedEmpty = h("p", { class: "empty", text: "Nothing logged yet today." });
   const history = h("div", { class: "history" });
 
   root.replaceChildren(h("main", { class: "home" },
     h("header", { class: "top" },
-      h("div", {}, dateLabel, h("h1", { text: "Water Pact" })),
-      h("button", { type: "button", class: "icon-btn", "aria-label": "Settings", onClick: () => openSettings(ctx) }, settingsIcon())),
+      h("div", { class: "top-text" }, dateLabel, h("h1", {}, titleButton)),
+      meButton),
     summary,
     syncNote,
     nudgeBanner,
-    tanks,
-    h("p", { class: "hint legend", text: "Dashed line: the goal. Arrow: where you should be by now." }),
-    h("section", { class: "panel", "aria-labelledby": "pour-title" },
-      h("div", { class: "panel-head" }, h("h2", { id: "pour-title", text: "Log a drink" }), undoBtn),
-      quick,
+    glasses,
+    spoken,
+    h("section", { class: "block", "aria-labelledby": "add-title" },
+      h("div", { class: "block-head" }, h("h2", { id: "add-title", text: "Add water" }), undoBtn),
+      presets,
       customForm),
-    inviteCard,
-    installCard,
-    h("section", { class: "panel", "aria-labelledby": "feed-title" },
-      h("h2", { id: "feed-title", text: "Today's log" }), feedList, feedEmpty),
-    h("section", { class: "panel", "aria-labelledby": "history-title" },
-      h("h2", { id: "history-title", text: "Last 4 weeks" }), history)));
+    h("section", { class: "block", "aria-labelledby": "feed-title" },
+      h("h2", { id: "feed-title", text: "Today" }), feedList, feedEmpty),
+    h("section", { class: "block", "aria-labelledby": "history-title" },
+      h("h2", { id: "history-title", text: "Last 4 weeks" }), history),
+    installCard));
 
   // ----- actions -----
   function currentModel() {
     const state = store.get();
     return buildModel({
-      pact: state.pact, outbox: state.outbox, memberId: state.identity ? state.identity.memberId : null,
+      pact: state.pact, outbox: state.outbox, memberId: state.pact ? state.pact.me : null,
       now: new Date(), deviceTz: deviceTimeZone(),
     });
   }
 
   function addDrink(ml) {
-    if (sync.logDrink(ml)) toast(`Logged ${fmtAmount(ml, store.get().unit)}`);
+    if (!sync.logDrink(ml)) return;
+    buzz();
+    spoken.textContent = `Logged ${fmtAmount(ml, store.get().unit)}`;
   }
 
   function undoLast() {
-    const { identity } = store.get();
-    const last = currentModel().feed.find((f) => f.memberId === identity.memberId);
+    const { pact } = store.get();
+    const last = pact && currentModel().feed.find((f) => f.memberId === pact.me);
     if (!last) return;
     sync.removeDrink(last.id);
     toast("Removed your last drink");
@@ -128,55 +158,25 @@ export function createHome(root, ctx) {
     addDrink(parsed.ml);
   }
 
-  async function shareInvite() {
-    const { identity } = store.get();
-    const url = ctx.inviteUrl(identity.code);
-    const result = await shareLink({
-      title: "Water Pact",
-      text: "Join my Water Pact so we both drink enough water.",
-      url,
-    });
-    if (result === "copied") toast("Invite link copied");
-    if (result === "failed") {
-      inviteLink.value = url;
-      inviteLink.hidden = false;
-      inviteLink.select();
-      toast("Copy the link below and send it");
-    }
-  }
-
-  function openInstallDialog() {
-    const note = platform.isIOS
-      ? "In the new app, tap “Link this device” and enter a link code from Settings here."
-      : "";
-    let dismiss = () => {};
-    const dialog = h("dialog", { class: "sheet", "aria-labelledby": "install-dialog-title" },
-      h("div", { class: "sheet-head" },
-        h("h2", { id: "install-dialog-title", text: "Install Water Pact" }),
-        h("button", { type: "button", class: "text-btn", text: "Close", onClick: () => dismiss() })),
-      installSteps({ platform, installPrompt: ctx.installPrompt, afterInstallNote: note }));
-    dismiss = openSheet(dialog);
-  }
-
   // ----- drawing -----
   function createCard() {
     const vessel = createVessel();
     const parts = {
       vessel,
-      name: h("h3", { class: "tank-name" }),
+      name: h("h3", { class: "glass-name" }),
       pill: h("span", { class: "pill" }),
       num: h("span", { class: "num" }),
-      unit: h("span", { class: "unit" }),
       of: h("p", { class: "of" }),
       last: h("p", { class: "last" }),
-      empty: h("p", { class: "empty-text", hidden: true }),
-      actions: h("div", { class: "tank-actions" }),
+      actions: h("div", { class: "glass-actions" }),
       actionKey: "",
+      total: null,
     };
-    parts.reading = h("p", { class: "reading" }, parts.num, parts.unit);
-    parts.el = h("article", { class: "tank" },
-      parts.name, parts.pill, h("div", { class: "vessel-wrap" }, vessel.root),
-      parts.reading, parts.of, parts.last, parts.empty, parts.actions);
+    parts.el = h("article", { class: "glass-card" },
+      h("div", { class: "glass-head" }, parts.name, parts.pill),
+      h("div", { class: "vessel-wrap" }, vessel.root),
+      h("p", { class: "reading" }, parts.num),
+      parts.of, parts.last, parts.actions);
     return parts;
   }
 
@@ -188,20 +188,19 @@ export function createHome(root, ctx) {
 
   function paintPerson(card, person, me, unit) {
     card.el.classList.toggle("is-me", person.isMe);
-    card.el.classList.remove("is-empty");
+    card.el.classList.toggle("is-friend", !person.isMe);
     card.name.textContent = person.isMe ? "You" : person.name;
     card.pill.dataset.kind = person.status.kind;
     card.pill.textContent = statusLabel(person.status, unit);
-    card.num.textContent = fmtNumber(person.totalMl, unit);
-    card.unit.textContent = unit;
+    countTo(card.num, person.totalMl, (value) => fmtNumber(value, unit));
     card.of.textContent = `of ${fmtAmount(person.goalMl, unit)}`;
-    card.last.textContent = person.lastAt ? `Last drink ${fmtTime(person.lastAt)}` : "No drinks yet today";
-    [card.reading, card.of, card.last].forEach((el) => { el.hidden = false; });
-    card.empty.hidden = true;
+    card.last.textContent = person.lastAt ? `Last drink ${fmtTime(person.lastAt)}` : "Nothing yet today";
     card.vessel.paint({
       totalMl: person.totalMl, goalMl: person.goalMl, expectedMl: person.expectedMl,
-      showPace: person.status.kind !== "done", unit,
+      showPace: person.status.kind !== "done",
     });
+    if (card.total !== null && person.totalMl > card.total) card.vessel.slosh();
+    card.total = person.totalMl;
 
     if (person.isMe) {
       setActions(card, "none", () => []);
@@ -225,38 +224,25 @@ export function createHome(root, ctx) {
     });
   }
 
-  function paintPlaceholder(card, title, text, unit) {
-    card.el.classList.remove("is-me");
-    card.el.classList.add("is-empty");
-    card.name.textContent = title;
-    card.pill.textContent = "";
-    [card.reading, card.of, card.last].forEach((el) => { el.hidden = true; });
-    card.empty.textContent = text;
-    card.empty.hidden = false;
-    card.vessel.paint({ totalMl: 0, goalMl: unit === "oz" ? 64 * ML_PER_OZ : DEFAULT_GOAL_ML, expectedMl: 0, showPace: false, unit });
-    setActions(card, "none", () => []);
-  }
-
-  function renderTanks(model, unit) {
-    const me = model.people.find((p) => p.isMe) || null;
-    const slots = model.people.map((p) => ({ key: p.id, person: p }));
-    if (!model.ready) slots.push({ key: "me-placeholder", title: "You", text: "Loading…" });
-    if (slots.length < 2) {
-      slots.push({
-        key: "friend-placeholder", title: "Your friend",
-        text: model.ready ? "Their glass appears here once they join." : "Loading…",
-      });
+  function renderGlasses(model, unit) {
+    if (!model.ready) {
+      if (glasses.firstChild !== loadingCards[0]) glasses.replaceChildren(...loadingCards);
+      return;
     }
-    const wanted = new Set(slots.map((s) => s.key));
-    [...cards.keys()].filter((k) => !wanted.has(k)).forEach((k) => { cards.get(k).el.remove(); cards.delete(k); });
+    loadingCards.forEach((el) => el.remove());
+    const me = model.people.find((p) => p.isMe) || null;
+    const wanted = new Set(model.people.map((p) => p.id));
+    [...cards.keys()].filter((id) => !wanted.has(id)).forEach((id) => { cards.get(id).el.remove(); cards.delete(id); });
 
-    slots.forEach((slot, i) => {
-      if (!cards.has(slot.key)) cards.set(slot.key, createCard());
-      const card = cards.get(slot.key);
-      if (tanks.children[i] !== card.el) tanks.insertBefore(card.el, tanks.children[i] || null);
-      if (slot.person) paintPerson(card, slot.person, me, unit);
-      else paintPlaceholder(card, slot.title, slot.text, unit);
+    model.people.forEach((person, i) => {
+      if (!cards.has(person.id)) cards.set(person.id, createCard());
+      const card = cards.get(person.id);
+      if (glasses.children[i] !== card.el) glasses.insertBefore(card.el, glasses.children[i] || null);
+      paintPerson(card, person, me, unit);
     });
+    const alone = model.people.length < 2;
+    if (alone && inviteCard.parentNode !== glasses) glasses.append(inviteCard);
+    if (!alone) inviteCard.remove();
   }
 
   function celebrate(model) {
@@ -270,8 +256,25 @@ export function createHome(root, ctx) {
         card.el.classList.add("is-celebrating");
         setTimeout(() => card.el.classList.remove("is-celebrating"), CELEBRATE_MS);
       }
+      if (p.isMe) buzz(30);
       toast(p.isMe ? "Goal hit. Nice work." : `${p.name} hit their goal`);
     });
+  }
+
+  function renderHeader(model, state) {
+    dateLabel.textContent = new Date().toLocaleDateString([], { weekday: "long", day: "numeric", month: "long" });
+    const me = model.people.find((p) => p.isMe);
+    const key = JSON.stringify(model.people.map((p) => [p.id, p.name]));
+    if (model.ready && key !== titleKey) {
+      titleKey = key;
+      titleText.replaceChildren(...pactTitle(model.people));
+      const others = model.people.filter((p) => !p.isMe).map((p) => p.name);
+      titleButton.setAttribute("aria-label", others.length
+        ? `Your pact: you and ${others.join(", ")}. Open to invite or change.`
+        : "Just you so far. Open to add a friend.");
+      meButton.replaceChildren(avatar(me ? me.name : "", "me"));
+    }
+    summary.textContent = summaryText(model, state.unit);
   }
 
   function renderPour(model, state) {
@@ -279,21 +282,21 @@ export function createHome(root, ctx) {
     const key = `${unit}|${bottleMl}`;
     if (presetKey !== key) {
       presetKey = key;
-      const presets = unit === "oz"
+      const sizes = unit === "oz"
         ? [{ label: "Cup", ml: 8 * ML_PER_OZ }, { label: "Bottle", ml: 16.9 * ML_PER_OZ }]
         : [{ label: "Glass", ml: 250 }, { label: "Bottle", ml: 500 }];
-      quick.replaceChildren(...[...presets, { label: "My bottle", ml: bottleMl }].map((p) => h("button", {
-        type: "button", class: "pour-btn",
-        "aria-label": `Log ${p.label.toLowerCase()}, ${fmtAmount(p.ml, unit)}`,
+      presets.replaceChildren(...[...sizes, { label: "My bottle", ml: bottleMl }].map((p) => h("button", {
+        type: "button", class: "preset",
+        "aria-label": `Add ${p.label.toLowerCase()}, ${fmtAmount(p.ml, unit)}`,
         onClick: () => addDrink(p.ml),
-      }, glassIcon(p.ml), h("span", { class: "label", text: p.label }), h("span", { class: "amt", text: fmtAmount(p.ml, unit) }))));
+      }, h("span", { class: "preset-amt", text: fmtNumber(p.ml, unit) }, h("small", { text: ` ${unit}` })), h("span", { class: "preset-label", text: p.label }))), moreBtn);
       custom.suffix.textContent = unit;
       custom.input.placeholder = unit === "oz" ? "12" : "330";
     }
     const canLog = model.ready && model.people.some((p) => p.isMe);
-    quick.querySelectorAll("button").forEach((b) => { b.disabled = !canLog; });
+    presets.querySelectorAll("button").forEach((b) => { b.disabled = !canLog; });
     customForm.querySelectorAll("input, button").forEach((el) => { el.disabled = !canLog; });
-    const mine = state.identity ? model.feed.filter((f) => f.memberId === state.identity.memberId) : [];
+    const mine = state.pact ? model.feed.filter((f) => f.memberId === state.pact.me) : [];
     undoBtn.disabled = !canLog || mine.length === 0;
   }
 
@@ -301,7 +304,7 @@ export function createHome(root, ctx) {
     const pending = model.pendingCount;
     const changes = pending === 1 ? "1 change" : `${pending} changes`;
     if (!state.online && pending > 0) syncNote.textContent = `Offline. ${changes} will sync when you're back online.`;
-    else if (!state.online) syncNote.textContent = model.ready ? "Offline. Showing the last saved log." : "Offline. Connect to load your pact.";
+    else if (!state.online) syncNote.textContent = model.ready ? "Offline. Showing the last saved log." : "Offline. Connect to load your log.";
     else if (state.trouble && pending > 0) syncNote.textContent = `The server isn't answering right now. ${changes} will sync when it does.`;
     else if (state.trouble) syncNote.textContent = "The server isn't answering right now. Showing the last saved log.";
     syncNote.hidden = state.online && !state.trouble;
@@ -313,22 +316,30 @@ export function createHome(root, ctx) {
     if (nudger && fresh) nudgeText.textContent = `${nudger.name} nudged you at ${fmtTime(me.nudgedAt)}. Time for a glass of water.`;
   }
 
+  /** An invite link opened while logged in: ask once whether to join. */
+  function askAboutInvite(model, state) {
+    const code = state.pendingInvite;
+    // joiningInvite: the sign-up screen is already using this invite.
+    if (!code || state.joiningInvite || !model.ready || promptedFor === code) return;
+    promptedFor = code;
+    promptInvite(ctx, code).then((asked) => {
+      // Offline or busy: try again the next time the screen refreshes.
+      if (!asked && promptedFor === code) promptedFor = null;
+    });
+  }
+
   function draw() {
     const state = store.get();
-    if (destroyed || !state.identity) return;
+    if (destroyed || !state.session) return;
     const model = currentModel();
     const { unit } = state;
 
-    dateLabel.textContent = new Date().toLocaleDateString([], { weekday: "long", day: "numeric", month: "long" });
-    summary.textContent = summaryText(model, unit);
+    renderHeader(model, state);
     renderNotes(model, state);
-    renderTanks(model, unit);
+    renderGlasses(model, unit);
     celebrate(model);
     renderPour(model, state);
-
-    const alone = model.ready && model.people.length < 2;
-    inviteCard.hidden = !alone;
-    if (alone) inviteCode.textContent = formatCode(state.identity.code);
+    askAboutInvite(model, state);
     installCard.hidden = !(platform.isMobile && !platform.isStandalone);
 
     // These lists are rebuilt only when what they show changed, so a redraw (every poll,
@@ -337,7 +348,7 @@ export function createHome(root, ctx) {
     const nextFeedKey = JSON.stringify([unit, names, model.feed]);
     if (nextFeedKey !== feedKey) {
       feedKey = nextFeedKey;
-      renderFeed({ list: feedList, empty: feedEmpty, model, unit, memberId: state.identity.memberId, onRemove: (id) => sync.removeDrink(id) });
+      renderFeed({ list: feedList, empty: feedEmpty, model, unit, memberId: state.pact ? state.pact.me : null, onRemove: (id) => sync.removeDrink(id) });
     }
     const nextHistoryKey = JSON.stringify([model.ready, names, model.people.map((p) => p.streak), model.teamStreak, model.weeks]);
     if (nextHistoryKey !== historyKey) {
@@ -371,7 +382,7 @@ export function createHome(root, ctx) {
     destroy() {
       destroyed = true;
       clearInterval(clock);
-      // A settings or install sheet left open would sit on top of the next screen.
+      // A sheet left open would sit on top of the next screen.
       closeSheets();
     },
   });

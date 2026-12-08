@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { applyOutbox, buildModel, summaryText, statusLabel } from "../js/model.js";
+import {
+  applyOutbox, buildModel, listNames, pactChangeNotice, summaryText, statusLabel,
+} from "../js/model.js";
 
 const ME = "me-id";
 const SAM = "sam-id";
@@ -181,4 +183,92 @@ test("status labels read naturally", () => {
   assert.equal(statusLabel({ kind: "pace", behindMl: 0 }, "ml", "en-US"), "On pace");
   assert.equal(statusLabel({ kind: "idle", behindMl: 0 }, "ml", "en-US"), "Not started");
   assert.equal(statusLabel({ kind: "behind", behindMl: 500 }, "ml", "en-US"), "Behind 500 ml");
+});
+
+test("names are listed the way a person would say them", () => {
+  assert.equal(listNames([]), "");
+  assert.equal(listNames(["Sam"]), "Sam");
+  assert.equal(listNames(["Sam", "Alex"]), "Sam and Alex");
+  assert.equal(listNames(["Sam", "Alex", "Jo"]), "Sam, Alex and Jo");
+  assert.equal(listNames(["Sam", "Alex", "Jo", "Ana"]), "Sam, Alex, Jo and Ana");
+});
+
+test("listing names leaves the list it was given alone", () => {
+  const names = Object.freeze(["Sam", "Alex", "Jo"]);
+  assert.equal(listNames(names), "Sam, Alex and Jo");
+  assert.deepEqual(names, ["Sam", "Alex", "Jo"]);
+});
+
+// What two fetches in a row look like, as far as who is in the pact goes.
+const MEMBER = Object.freeze({ me: { id: ME, name: "Mars" }, sam: { id: SAM, name: "Sam" }, ana: { id: "ana-id", name: "Ana" }, jo: { id: "jo-id", name: "Jo" } });
+const roster = (id, ...who) => ({ id, me: ME, members: who.map((key) => MEMBER[key]) });
+
+test("the first fetch on a device announces nothing", () => {
+  assert.equal(pactChangeNotice(null, roster("pact-1", "me", "sam")), null);
+  assert.equal(pactChangeNotice(undefined, roster("pact-1", "me")), null);
+  assert.equal(pactChangeNotice(roster("pact-1", "me", "sam"), null), null);
+});
+
+test("a pact fetched for a different person is not compared with the last one", () => {
+  const prev = roster("pact-1", "me", "sam");
+  const next = { id: "pact-2", me: SAM, members: [MEMBER.sam, MEMBER.ana] };
+  assert.equal(pactChangeNotice(prev, next), null);
+  assert.equal(pactChangeNotice(prev, { ...prev, me: SAM }), null, "even in the same pact");
+});
+
+test("moving into a pact with other people names them", () => {
+  assert.equal(pactChangeNotice(roster("pact-1", "me"), roster("pact-2", "sam", "me")), "You're now in a pact with Sam.");
+  assert.equal(
+    pactChangeNotice(roster("pact-1", "me"), roster("pact-2", "sam", "ana", "me", "jo")),
+    "You're now in a pact with Sam, Ana and Jo.",
+  );
+  assert.equal(
+    pactChangeNotice(roster("pact-1", "me", "sam"), roster("pact-2", "me", "ana")),
+    "You're now in a pact with Ana.",
+    "straight from one shared pact into another",
+  );
+});
+
+test("moving into a pact alone says the log came along", () => {
+  assert.equal(
+    pactChangeNotice(roster("pact-1", "me", "sam"), roster("pact-2", "me")),
+    "You're on your own now. Your log came with you.",
+  );
+});
+
+test("someone joining the pact is announced by name", () => {
+  assert.equal(pactChangeNotice(roster("pact-1", "me"), roster("pact-1", "me", "sam")), "Sam joined your pact.");
+  assert.equal(
+    pactChangeNotice(roster("pact-1", "me", "sam"), roster("pact-1", "me", "sam", "ana", "jo")),
+    "Ana and Jo joined your pact.",
+  );
+});
+
+test("someone leaving the pact is announced by the name they had", () => {
+  assert.equal(pactChangeNotice(roster("pact-1", "me", "sam"), roster("pact-1", "me")), "Sam is no longer in the pact.");
+  assert.equal(
+    pactChangeNotice(roster("pact-1", "me", "sam", "ana", "jo"), roster("pact-1", "me", "jo")),
+    "Sam and Ana are no longer in the pact.",
+  );
+});
+
+test("when one person joins as another leaves, the arrival is what gets announced", () => {
+  assert.equal(pactChangeNotice(roster("pact-1", "me", "sam"), roster("pact-1", "me", "ana")), "Ana joined your pact.");
+});
+
+test("the same people in the same pact is nothing to announce", () => {
+  assert.equal(pactChangeNotice(roster("pact-1", "me", "sam"), roster("pact-1", "me", "sam")), null);
+  assert.equal(pactChangeNotice(roster("pact-1", "me"), roster("pact-1", "me")), null);
+  assert.equal(pactChangeNotice(roster("pact-1", "me", "sam"), roster("pact-1", "sam", "me")), null, "order does not matter");
+});
+
+test("a friend changing their name, or new drinks arriving, is not a change of people", () => {
+  const prev = { ...pactFixture(), id: "pact-1", me: ME };
+  const next = {
+    ...prev,
+    rev: prev.rev + 1,
+    members: prev.members.map((m) => (m.id === SAM ? { ...m, name: "Sammy", goal_ml: 3000 } : m)),
+    entries: [...prev.entries, { id: "s9", member_id: SAM, ml: 300, goal_ml: 3000, at: "2026-11-11T13:45:00Z", day: "2026-11-11" }],
+  };
+  assert.equal(pactChangeNotice(prev, next), null);
 });

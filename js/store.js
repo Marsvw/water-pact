@@ -1,9 +1,11 @@
 // App state: one immutable object, replaced on every change, with the parts
 // worth keeping saved to this device.
-import { LIMITS, ML_PER_OZ } from "./logic.js";
+import { LIMITS, ML_PER_OZ, normalizeCode } from "./logic.js";
 
-const STORAGE_KEY = "waterpact.v2";
-const PERSISTED = ["identity", "unit", "bottleMl", "outbox", "pact", "installDismissed"];
+const STORAGE_KEY = "waterpact.v3";
+// Version 2 kept a device key here. Accounts replaced it, so it is cleared on sight.
+const OLD_STORAGE_KEYS = ["waterpact.v2"];
+const PERSISTED = ["session", "unit", "bottleMl", "outbox", "pact", "installDismissed", "pendingInvite"];
 const MAX_OUTBOX = 500;
 
 const isText = (v) => typeof v === "string" && v.length > 0;
@@ -14,9 +16,17 @@ function defaultUnit() {
   return language.toLowerCase() === "en-us" ? "oz" : "ml";
 }
 
-function cleanIdentity(raw) {
-  if (!isObject(raw) || !isText(raw.code) || !isText(raw.memberId) || !isText(raw.key)) return null;
-  return { code: raw.code, memberId: raw.memberId, key: raw.key };
+function cleanSession(raw) {
+  const ok = isObject(raw) && isText(raw.userId) && isText(raw.accessToken) && isText(raw.refreshToken)
+    && Number.isFinite(raw.expiresAt);
+  if (!ok) return null;
+  return {
+    userId: raw.userId,
+    email: isText(raw.email) ? raw.email : "",
+    accessToken: raw.accessToken,
+    refreshToken: raw.refreshToken,
+    expiresAt: raw.expiresAt,
+  };
 }
 
 function cleanOp(op) {
@@ -27,7 +37,8 @@ function cleanOp(op) {
 }
 
 function cleanPact(raw) {
-  const ok = isObject(raw) && Number.isFinite(raw.rev) && isText(raw.since) && isText(raw.recentFrom)
+  const ok = isObject(raw) && isText(raw.id) && isText(raw.me) && isText(raw.inviteCode)
+    && Number.isFinite(raw.rev) && isText(raw.since) && isText(raw.recentFrom)
     && Array.isArray(raw.members) && Array.isArray(raw.days) && Array.isArray(raw.entries);
   return ok ? raw : null;
 }
@@ -38,22 +49,36 @@ export function sanitizeSaved(raw) {
   const unit = saved.unit === "ml" || saved.unit === "oz" ? saved.unit : defaultUnit();
   const bottleOk = Number.isFinite(saved.bottleMl)
     && saved.bottleMl >= LIMITS.drinkMinMl && saved.bottleMl <= LIMITS.drinkMaxMl;
-  const identity = cleanIdentity(saved.identity);
+  const session = cleanSession(saved.session);
   return Object.freeze({
-    identity,
+    session,          // the saved login, or null when logged out
     unit,
     bottleMl: bottleOk ? saved.bottleMl : (unit === "oz" ? Math.round(24 * ML_PER_OZ) : 750),
-    outbox: identity && Array.isArray(saved.outbox) ? saved.outbox.map(cleanOp).filter(Boolean).slice(0, MAX_OUTBOX) : [],
-    pact: identity ? cleanPact(saved.pact) : null,
+    outbox: session && Array.isArray(saved.outbox) ? saved.outbox.map(cleanOp).filter(Boolean).slice(0, MAX_OUTBOX) : [],
+    pact: session ? cleanPact(saved.pact) : null,
     installDismissed: saved.installDismissed === true,
+    pendingInvite: normalizeCode(saved.pendingInvite), // an invite opened but not acted on yet
+    needsProfile: false, // true: logged in, but no name and goal yet
+    joiningInvite: false, // true: signing up through an invite, about to join it
     online: true,    // false: no connection
     trouble: false,  // true: connected, but the server is not answering properly
     notice: null,
   });
 }
 
+/** The login as another tab of this app last saved it, or null. */
+export function readSavedSession(storage = globalThis.localStorage) {
+  try {
+    const saved = JSON.parse(storage.getItem(STORAGE_KEY) || "null");
+    return cleanSession(isObject(saved) ? saved.session : null);
+  } catch {
+    return null;
+  }
+}
+
 export function loadSaved(storage = globalThis.localStorage) {
   try {
+    OLD_STORAGE_KEYS.forEach((key) => storage.removeItem(key));
     return sanitizeSaved(JSON.parse(storage.getItem(STORAGE_KEY) || "null"));
   } catch {
     // Private mode or blocked storage: the app still works for this visit.
@@ -92,6 +117,8 @@ export function createStore(initial) {
     },
   });
 }
+
+export const STORAGE_KEY_NAME = STORAGE_KEY;
 
 /** True when something worth saving differs between two states. */
 export const persistedChanged = (a, b) => PERSISTED.some((k) => a[k] !== b[k]);

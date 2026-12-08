@@ -1,23 +1,20 @@
-// Settings sheet: your name and goal, units, bottle size, inviting, linking a device, leaving.
-import { LIMITS, cleanName, fmtNumber, formatCode } from "../logic.js";
-import { refusalText } from "../sync.js";
-import { field, fmtTime, h, openSheet, readAmount, setAmount, shareLink, switchAmountUnit, toast } from "./dom.js";
+// Settings sheet: your name and goal, units, bottle size, and your account.
+import { LIMITS, cleanName, fmtNumber } from "../logic.js";
+import { field, h, readAmount, setAmount, sheet, switchAmountUnit, toast, twoTap } from "./dom.js";
 import { goalHelper } from "./goal-helper.js";
+import { openInstall } from "./install.js";
 
-const APP_VERSION = "2.1.0";
+const APP_VERSION = "3.0.0";
 
 /**
- * @param {{ api: object, store: object, sync: object, inviteUrl: (code: string) => string }} ctx
+ * @param {{ store: object, sync: object, platform: object, installPrompt: () => any }} ctx
  */
 export function openSettings(ctx) {
-  const { api, store, sync } = ctx;
+  const { store, sync, platform } = ctx;
   const state = store.get();
-  if (!state.identity) return;
-  const me = state.pact ? state.pact.members.find((m) => m.id === state.identity.memberId) : null;
-
-  const dialog = h("dialog", { class: "sheet", "aria-labelledby": "settings-title" });
-  let dismiss = () => {};
-  const close = () => dismiss();
+  if (!state.session) return;
+  const me = state.pact ? state.pact.members.find((m) => m.id === state.pact.me) : null;
+  let close = () => {};
 
   // ----- profile, bottle size and units -----
   const name = field({ id: "settings-name", label: "Your name", maxlength: LIMITS.nameMax, autocomplete: "given-name", value: me ? me.name : "" });
@@ -50,7 +47,7 @@ export function openSettings(ctx) {
   }));
 
   const profileForm = h("form", {
-    class: "panel", novalidate: true,
+    class: "form", novalidate: true,
     onSubmit: async (evt) => {
       evt.preventDefault();
       const unit = store.get().unit;
@@ -82,82 +79,33 @@ export function openSettings(ctx) {
   error,
   save);
 
-  // ----- invite -----
-  const inviteLink = h("input", { class: "link-out", type: "text", readOnly: true, hidden: true, "aria-label": "Invite link" });
-  const inviteStatus = h("p", { class: "hint", role: "status", hidden: true });
-  const invite = h("section", { class: "panel" },
-    h("h3", { text: "Invite a friend" }),
-    h("div", { class: "code-box" },
-      h("span", { class: "code-label", text: "Invite code" }),
-      h("strong", { class: "code", text: formatCode(state.identity.code) })),
-    h("button", {
-      type: "button", class: "ghost-btn", text: "Share invite link",
-      onClick: async () => {
-        const url = ctx.inviteUrl(state.identity.code);
-        const result = await shareLink({ title: "Water Pact", text: "Join my Water Pact so we both drink enough water.", url });
-        if (result === "copied") inviteStatus.textContent = "Invite link copied. Paste it into a message to your friend.";
-        if (result === "failed") {
-          inviteLink.value = url;
-          inviteLink.hidden = false;
-          inviteLink.select();
-          inviteStatus.textContent = "Copy this link and send it to your friend.";
-        }
-        inviteStatus.hidden = result === "shared" || result === "cancelled";
-      },
-    }),
-    inviteStatus,
-    inviteLink);
+  // ----- install -----
+  const install = platform.isMobile && !platform.isStandalone && h("section", { class: "sheet-section" },
+    h("h3", { text: "Install the app" }),
+    h("p", { class: "hint", text: "Put Water Pact on your home screen: one tap to open, full screen." }),
+    h("button", { type: "button", class: "ghost-btn", text: "Show me how", onClick: () => openInstall(ctx) }));
 
-  // ----- link another device -----
-  const linkOut = h("div", { class: "code-box", hidden: true });
-  const linkButton = h("button", {
-    type: "button", class: "ghost-btn", text: "Get a link code",
-    onClick: async () => {
-      linkButton.disabled = true;
-      try {
-        const { linkCode, expiresAt } = await api.createLinkCode(store.get().identity);
-        linkOut.replaceChildren(
-          h("span", { class: "code-label", text: "Link code" }),
-          h("strong", { class: "code", text: formatCode(linkCode) }),
-          h("span", { class: "hint", text: `Works once, until ${fmtTime(expiresAt)}. On the other device choose “Link this one” and type it in.` }));
-      } catch (e) {
-        linkOut.replaceChildren(h("span", { class: "error", role: "alert", text: refusalText(e.code) }));
-      }
-      linkOut.hidden = false;
-      linkButton.disabled = false;
-    },
-  });
-  const link = h("section", { class: "panel" },
-    h("h3", { text: "Use on another device" }),
-    h("p", { class: "hint", text: "Opens your log on a second phone, or in the installed app if you joined in the browser." }),
-    linkButton,
-    linkOut);
+  // ----- account -----
+  const deleteError = h("p", { class: "error", role: "alert", hidden: true });
+  const deleteButton = twoTap(
+    h("button", { type: "button", class: "text-btn is-danger", text: "Delete my account" }),
+    "Tap again to delete your account and log for good",
+    async () => {
+      const result = await sync.deleteAccount();
+      if (result.ok) return true;
+      deleteError.textContent = result.message;
+      deleteError.hidden = false;
+      return false;
+    });
+  const account = h("section", { class: "sheet-section" },
+    h("h3", { text: "Account" }),
+    h("p", { class: "hint" }, "Logged in as ", h("strong", { text: state.session.email || "your account" }), ". Log in with the same details on another phone to see the same log."),
+    h("button", { type: "button", class: "ghost-btn", text: "Log out", onClick: () => sync.logOut() }),
+    deleteButton,
+    deleteError);
 
-  // ----- leave -----
-  let armed = false;
-  const leaveButton = h("button", {
-    type: "button", class: "danger-btn", text: "Leave this pact",
-    onClick: async () => {
-      if (!armed) {
-        armed = true;
-        leaveButton.textContent = "Tap again to delete your log and leave";
-        return;
-      }
-      leaveButton.disabled = true;
-      if (await sync.leave()) close();
-      else leaveButton.disabled = false;
-    },
-  });
-  const leave = h("section", { class: "panel" },
-    h("h3", { text: "Leave" }),
-    h("p", { class: "hint", text: "Leaving deletes your drinks from the pact for good. Your friend keeps theirs." }),
-    leaveButton);
-
-  dialog.append(
-    h("div", { class: "sheet-head" },
-      h("h2", { id: "settings-title", text: "Settings" }),
-      h("button", { type: "button", class: "text-btn", text: "Close", onClick: close })),
-    profileForm, invite, link, leave,
+  const opened = sheet({ title: "Settings", id: "settings-title" },
+    profileForm, install, account,
     h("p", { class: "hint version", text: `Water Pact ${APP_VERSION}` }));
-  dismiss = openSheet(dialog);
+  close = opened.close;
 }
