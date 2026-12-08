@@ -1,7 +1,7 @@
 // Everything before the main screen: welcome, creating an account, logging in,
 // and picking a name and goal the first time.
 import { authText, cleanEmail, passwordOk, PASSWORD_MIN } from "../auth.js";
-import { LIMITS, ML_PER_OZ, cleanName, fmtNumber } from "../logic.js";
+import { LIMITS, ML_PER_OZ, cleanName, fmtRange } from "../logic.js";
 import { listNames } from "../model.js";
 import { field, h, passwordField, readAmount, setAmount, switchAmountUnit, toast } from "./dom.js";
 import { goalHelper } from "./goal-helper.js";
@@ -138,7 +138,7 @@ export function createAccount(root, ctx) {
       const cleanedName = cleanName(name.input.value);
       const parsedGoal = readAmount(goal.input, currentUnit, LIMITS.goalMinMl, LIMITS.goalMaxMl);
       if (!cleanedName) return fail("Enter your name so your friend knows it's you.");
-      if (!parsedGoal.ok) return fail(`Pick a goal between ${fmtNumber(LIMITS.goalMinMl, currentUnit)} and ${fmtNumber(LIMITS.goalMaxMl, currentUnit)} ${currentUnit}.`);
+      if (!parsedGoal.ok) return fail(`Pick a goal between ${fmtRange(LIMITS.goalMinMl, LIMITS.goalMaxMl, currentUnit)}.`);
       error.hidden = true;
       submit.disabled = true;
       // They arrived through a friend's invite and saw who it is from, so put them together.

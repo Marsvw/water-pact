@@ -2,13 +2,13 @@
 // deleting the account, and answers that arrive after the login changed.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { deviceTimeZone } from "../js/logic.js";
+import { deviceTimeZone, newId } from "../js/logic.js";
 import { refusalText } from "../js/sync.js";
 import { asOwner } from "../dev/pg.mjs";
 import {
   CLEARED, LOGGED_OUT, PASSWORD, answerHeld, db, device, friends, holdAnswers, joinedDevice,
   loggedOutState, memberNames, myEntries, myId, newEmail, requests, revokeLogins, settle,
-  signedUpDevice, supabase,
+  signedUpDevice, supabase, today,
 } from "./helpers/sync-device.mjs";
 
 // ---------- logging in and setting up ----------
@@ -212,6 +212,18 @@ test("sending a drink that finds the profile gone goes back to the set-up screen
   assert.deepEqual(dev.messages, []);
 });
 
+test("a direct change that finds the profile gone goes back to the set-up screen and says why", async () => {
+  for (const act of [(dev) => dev.sync.saveProfile({ name: "Mars", goalMl: 2500 }), (dev) => dev.sync.clearNudge()]) {
+    const dev = await joinedDevice();
+    await asOwner(db, "delete from water_pact.members where user_id = $1", [dev.store.get().session.userId]);
+    await act(dev);
+    const state = dev.store.get();
+    assert.deepEqual([state.needsProfile, state.pact, state.outbox], [true, null, []]);
+    assert.ok(state.session);
+    assert.ok(dev.messages.every((m) => m === refusalText("wp_no_profile")));
+  }
+});
+
 // ---------- deleting the account ----------
 
 test("deleting the account removes it on the server and logs out with a notice", async () => {
@@ -397,4 +409,206 @@ test("a login renewed while a drink is being sent does not leave the drink in th
   assert.deepEqual(dev.store.get().outbox, []);
   assert.deepEqual(myEntries(dev).map((e) => e.ml), [350]);
   assert.equal(requests(dev, "wp_log_drink").length, 1, "sent once");
+});
+
+test("drinks still waiting when the login runs out are sent once the same person logs in again", async () => {
+  const dev = await joinedDevice();
+  dev.network.up = false;
+  dev.sync.logDrink(300);
+  await settle(dev);
+  dev.network.up = true;
+  revokeLogins();
+  await dev.sync.refresh();
+  assert.equal(dev.store.get().session, null);
+  assert.equal(dev.store.get().outbox.length, 1, "kept on the device, not thrown away");
+
+  await dev.sync.adopt(await dev.auth.signIn({ email: dev.email, password: PASSWORD }));
+  await settle(dev);
+  assert.deepEqual(dev.store.get().outbox, []);
+  assert.deepEqual(myEntries(dev).map((e) => e.ml), [300]);
+});
+
+test("someone else logging in on the device never sends the previous person's waiting drinks", async () => {
+  const first = await joinedDevice("First");
+  const second = await joinedDevice("Second");
+  first.network.up = false;
+  first.sync.logDrink(300);
+  await settle(first);
+  first.network.up = true;
+  first.network.calls.length = 0;
+  await first.sync.logOut();
+  await first.sync.adopt(await first.auth.signIn({ email: second.email, password: PASSWORD }));
+  await settle(first);
+  assert.deepEqual(first.store.get().outbox, []);
+  assert.deepEqual(requests(first, "wp_log_drink"), []);
+});
+
+test("another tab's waiting drinks are taken over, so two tabs never overwrite each other", async () => {
+  const dev = await joinedDevice();
+  const otherTab = [{ opId: "o1", type: "log", id: newId(), ml: 400, goalMl: 2000, at: new Date().toISOString(), day: today() }];
+  dev.sync.takeSaved({ session: dev.store.get().session, outbox: otherTab, outboxOwner: dev.store.get().session.userId });
+  await settle(dev);
+  assert.deepEqual(myEntries(dev).map((e) => e.ml), [400]);
+});
+
+// ---------- two tabs ----------
+
+const queued = (ml) => ({ opId: newId(), type: "log", id: newId(), ml, goalMl: 2000, at: new Date().toISOString(), day: today() });
+
+test("a drink sent by the other tab is not sent again, and one queued here is kept", async () => {
+  const dev = await joinedDevice();
+  const uid = dev.store.get().session.userId;
+  const [sentThere, onlyHere] = [queued(300), queued(400)];
+  dev.network.up = false;
+  dev.store.set({ outbox: [sentThere, onlyHere] });
+  dev.sync.takeSaved({ session: dev.store.get().session, outbox: [], outboxOwner: uid, sentOps: [{ id: sentThere.opId, at: Date.now() }] });
+  assert.deepEqual(dev.store.get().outbox, [onlyHere]);
+  assert.ok(dev.store.get().sentOps.some((e) => e.id === sentThere.opId));
+});
+
+test("a drink the other tab logged and then took back is not brought back by this one", async () => {
+  const dev = await joinedDevice();
+  const uid = dev.store.get().session.userId;
+  const drink = queued(300);
+  const takeBack = { opId: newId(), type: "remove", id: drink.id };
+  dev.network.up = false;
+  dev.store.set({ outbox: [drink] });
+  dev.network.up = true;
+  dev.network.calls.length = 0;
+  dev.sync.takeSaved({ session: dev.store.get().session, outbox: [], outboxOwner: uid, sentOps: [{ id: takeBack.opId, at: Date.now() }, { id: drink.opId, at: Date.now() - 1 }] });
+  await settle(dev);
+  assert.deepEqual(dev.store.get().outbox, []);
+  assert.deepEqual(requests(dev, "wp_log_drink"), []);
+});
+
+test("logging in in another tab brings that tab's waiting drinks along, and sends them", async () => {
+  const owner = await joinedDevice();
+  const session = owner.store.get().session;
+  const drink = queued(450);
+  const tab = device();
+  tab.sync.takeSaved({ session, outbox: [drink], outboxOwner: session.userId, sentOps: [] });
+  await settle(tab);
+  assert.deepEqual(tab.store.get().outbox, []);
+  assert.deepEqual(myEntries(tab).map((e) => e.ml), [450]);
+});
+
+test("logging out or deleting the account in another tab is followed here, queue and all", async () => {
+  const dev = await joinedDevice();
+  dev.network.up = false;
+  dev.sync.logDrink(300);
+  await settle(dev);
+  dev.sync.takeSaved({ session: null, outbox: [], outboxOwner: null, sentOps: [] });
+  assert.deepEqual(loggedOutState(dev), CLEARED);
+  assert.deepEqual([dev.store.get().outbox, dev.store.get().outboxOwner], [[], null], "a deleted account's drinks are not written back");
+});
+
+test("an answer about the previous login never logs out, or sends as, the person who logged in since", async () => {
+  const first = await joinedDevice("First");
+  const second = await joinedDevice("Second");
+  const dev = first;
+  revokeLogins(); // the first login's next request is refused
+  const secondSession = await second.auth.signIn({ email: second.email, password: PASSWORD });
+  const release = holdAnswers(dev, "wp_log_drink");
+  dev.sync.logDrink(300);
+  await answerHeld(dev, "wp_log_drink");
+  dev.store.set({ session: secondSession }); // another account takes over while the refusal is on its way
+  release();
+  await settle(dev);
+  assert.equal(dev.store.get().session.userId, secondSession.userId, "still logged in as the new person");
+  assert.equal(requests(dev, "wp_log_drink").length, 1, "not sent again with the new person's login");
+  await dev.sync.refresh({ force: true });
+  assert.deepEqual(myEntries(dev), [], "the drink did not land in the new person's log");
+});
+
+test("a second tab leaves the 'pick a name' screen once the first tab has finished it", async () => {
+  const first = await signedUpDevice();
+  const session = first.store.get().session;
+  const second = device();
+  second.sync.takeSaved({ session, outbox: [], outboxOwner: session.userId, sentOps: [], pact: null });
+  await settle(second);
+  assert.equal(second.store.get().needsProfile, true);
+
+  assert.deepEqual(await first.sync.setUpProfile({ name: "Mars", goalMl: 2000 }), { ok: true });
+  second.sync.takeSaved({ session, outbox: [], outboxOwner: session.userId, sentOps: [], pact: first.store.get().pact });
+  await settle(second);
+  assert.equal(second.store.get().needsProfile, false);
+  assert.deepEqual(memberNames(second), ["Mars"]);
+});
+
+test("a drink the server took just as the person logged out is not sent again at the next login", async () => {
+  const dev = await joinedDevice();
+  const release = holdAnswers(dev, "wp_log_drink");
+  dev.sync.logDrink(300);
+  await answerHeld(dev, "wp_log_drink");
+  await dev.sync.logOut();
+  release();
+  await settle(dev);
+  assert.deepEqual(dev.store.get().outbox, [], "the server had it, so it is not waiting any more");
+  await dev.sync.adopt(await dev.auth.signIn({ email: dev.email, password: PASSWORD }));
+  await settle(dev);
+  assert.equal(requests(dev, "wp_log_drink").length, 1);
+});
+
+test("with a long history of sent changes, this tab's own most recent ones are still remembered", async () => {
+  const dev = await joinedDevice();
+  const uid = dev.store.get().session.userId;
+  const drink = queued(300);
+  const t = Date.now();
+  const old = (n, tag) => Array.from({ length: n }, (_, i) => ({ id: `${tag}-${i}`, at: t - 1000 - i }));
+  dev.network.up = false;
+  dev.store.set({ outbox: [], sentOps: [{ id: drink.opId, at: t }, ...old(199, "mine")] });
+  dev.sync.takeSaved({ session: dev.store.get().session, outbox: [drink], outboxOwner: uid, sentOps: old(200, "theirs") });
+  assert.deepEqual(dev.store.get().outbox, [], "already sent here, so not queued again");
+  assert.ok(dev.store.get().sentOps.some((e) => e.id === drink.opId));
+});
+
+test("two tabs with long histories hear each other once and then go quiet", async () => {
+  const a = await joinedDevice();
+  const session = a.store.get().session;
+  const t = Date.now();
+  const shared = Array.from({ length: 200 }, (_, i) => ({ id: `s-${i}`, at: t - 1000 - i }));
+  const b = device();
+  b.store.set({ session, outboxOwner: session.userId, sentOps: [{ id: "only-b", at: t - 5 }, ...shared].slice(0, 200), pact: a.store.get().pact });
+  a.store.set({ sentOps: [{ id: "only-a", at: t - 3 }, ...shared].slice(0, 200) });
+  const saved = (dev) => ({ ...dev.store.get() });
+  let writes = 0;
+  for (let round = 0; round < 6; round++) {
+    const [from, to] = round % 2 ? [b, a] : [a, b];
+    const before = to.store.get();
+    to.sync.takeSaved(saved(from));
+    if (to.store.get() !== before) writes++;
+  }
+  assert.ok(writes <= 2, `settled after ${writes} writes`);
+  assert.deepEqual(a.store.get().sentOps, b.store.get().sentOps);
+});
+
+test("a late copy of a drink that was taken back is not shown again while waiting for the next fetch", async () => {
+  const dev = await joinedDevice();
+  dev.sync.logDrink(300);
+  await settle(dev);
+  const [drink] = myEntries(dev);
+  await dev.api.removeDrink(drink.id); // taken back elsewhere
+  await dev.sync.refresh({ force: true });
+  assert.deepEqual(myEntries(dev), []);
+  dev.network.busy.add("wp_get_pact"); // the fetch after sending fails, so only the local copy shows
+  dev.store.set({ outbox: [{ opId: newId(), type: "log", id: drink.id, ml: 300, goalMl: 2000, at: drink.at, day: drink.day }] });
+  await dev.sync.flush();
+  await settle(dev);
+  assert.deepEqual(dev.store.get().outbox, []);
+  assert.deepEqual(myEntries(dev), [], "not folded back in");
+});
+
+test("taking a drink back with nobody logged in says so, and queues nothing", async () => {
+  const dev = await joinedDevice();
+  const id = dev.sync.logDrink(300);
+  await settle(dev);
+  await dev.sync.logOut();
+  assert.equal(dev.sync.removeDrink(id), false);
+  assert.ok(dev.store.get().outbox.every((op) => op.type !== "remove"));
+});
+
+test("saving the goal tells the server which day it is on this phone", async () => {
+  const dev = await joinedDevice();
+  assert.deepEqual(await dev.sync.saveProfile({ name: "Mars", goalMl: 2500 }), { ok: true });
+  assert.equal(requests(dev, "wp_update_member").at(-1).body.p_day, today());
 });

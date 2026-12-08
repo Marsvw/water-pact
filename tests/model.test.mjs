@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  applyOutbox, buildModel, listNames, pactChangeNotice, summaryText, statusLabel,
+  applyOutbox, buildModel, listNames, pactChangeNotice, statusLabel,
 } from "../js/model.js";
 
 const ME = "me-id";
@@ -125,59 +125,6 @@ test("the team streak needs everyone to hit their goal on the same days", () => 
   assert.equal(solo.teamStreak, null);
 });
 
-test("the calendar shows four Monday-first weeks with a bar per person", () => {
-  const { weeks } = build();
-  assert.equal(weeks.length, 4);
-  const thisWeek = weeks[3];
-  assert.deepEqual(thisWeek.map((d) => d.key), [
-    "2026-11-09", "2026-11-10", "2026-11-11", "2026-11-12", "2026-11-13", "2026-11-14", "2026-11-15",
-  ]);
-  assert.deepEqual(thisWeek.map((d) => d.isToday), [false, false, true, false, false, false, false]);
-  assert.deepEqual(thisWeek.map((d) => d.isFuture), [false, false, false, true, true, true, true]);
-  const monday = thisWeek[0];
-  assert.deepEqual(monday.bars, [
-    { memberId: ME, ratio: 1, met: true },
-    { memberId: SAM, ratio: 1, met: true },
-  ]);
-  const tuesday = thisWeek[1];
-  assert.deepEqual(tuesday.bars[1], { memberId: SAM, ratio: 0.4, met: false });
-  assert.equal(tuesday.bars[0].ratio, 1, "ratio is capped at a full bar");
-});
-
-test("the summary sentence covers each situation", () => {
-  const fmt = (model) => summaryText(model, "ml", "en-US");
-  assert.equal(fmt(build()), "You need 1,250 ml more. Sam needs 1,750 ml.");
-
-  const alone = buildModel({
-    pact: pactFixture({ members: pactFixture().members.filter((m) => m.id === ME) }),
-    outbox: [], memberId: ME, now: NOW, deviceTz: TZ,
-  });
-  assert.equal(fmt(alone), "You need 1,250 ml more today. Invite your friend to get the pact going.");
-
-  const meDone = build({ outbox: [{ opId: "o", type: "log", id: "big", ml: 1250, at: "2026-11-11T13:00:00Z", day: "2026-11-11", goalMl: 2000 }] });
-  assert.equal(fmt(meDone), "You hit your goal. Sam still needs 1,750 ml.");
-
-  const samDone = buildModel({
-    pact: pactFixture({ entries: [...pactFixture().entries, { id: "s4", member_id: SAM, ml: 1750, goal_ml: 2500, at: "2026-11-11T13:40:00Z", day: "2026-11-11" }] }),
-    outbox: [], memberId: ME, now: NOW, deviceTz: TZ,
-  });
-  assert.equal(fmt(samDone), "Sam hit their goal. You need 1,250 ml more.");
-
-  const both = buildModel({
-    pact: pactFixture({ entries: [...pactFixture().entries, { id: "s4", member_id: SAM, ml: 1750, goal_ml: 2500, at: "2026-11-11T13:40:00Z", day: "2026-11-11" }] }),
-    outbox: [{ opId: "o", type: "log", id: "big", ml: 1250, at: "2026-11-11T13:00:00Z", day: "2026-11-11", goalMl: 2000 }],
-    memberId: ME, now: NOW, deviceTz: TZ,
-  });
-  assert.equal(fmt(both), "You both hit your goal today.");
-  assert.equal(fmt({ ready: false, people: [] }), "Loading today's log…");
-});
-
-test("three or more people get a count instead of names", () => {
-  const members = [...pactFixture().members, { id: "ana", name: "Ana", goal_ml: 2000, tz: TZ, joined_at: "2026-11-03T10:00:00Z", nudged_by: null, nudged_at: null }];
-  const model = buildModel({ pact: pactFixture({ members }), outbox: [], memberId: ME, now: NOW, deviceTz: TZ });
-  assert.equal(summaryText(model, "ml", "en-US"), "0 of 3 people have hit their goal today.");
-});
-
 test("status labels read naturally", () => {
   assert.equal(statusLabel({ kind: "done", behindMl: 0 }, "ml", "en-US"), "Goal hit");
   assert.equal(statusLabel({ kind: "pace", behindMl: 0 }, "ml", "en-US"), "On pace");
@@ -271,4 +218,25 @@ test("a friend changing their name, or new drinks arriving, is not a change of p
     entries: [...prev.entries, { id: "s9", member_id: SAM, ml: 300, goal_ml: 3000, at: "2026-11-11T13:45:00Z", day: "2026-11-11" }],
   };
   assert.equal(pactChangeNotice(prev, next), null);
+});
+
+test("the shared streak waits for a friend whose day is still open in another time zone", () => {
+  const goal = 2000;
+  const members = [
+    { id: ME, name: "Mars", goal_ml: goal, tz: "Australia/Sydney", joined_at: "1", nudged_by: null, nudged_at: null },
+    { id: SAM, name: "Sam", goal_ml: goal, tz: "Europe/London", joined_at: "2", nudged_by: null, nudged_at: null },
+  ];
+  const days = [];
+  for (let d = 1; d <= 6; d++) for (const id of [ME, SAM]) days.push({ member_id: id, day: `2026-12-0${d}`, total_ml: goal, goal_ml: goal });
+  const drink = (id, member_id, ml, at, day) => ({ id, member_id, ml, goal_ml: goal, at, day });
+  const entries = [
+    drink("1", ME, 2000, "2026-12-07T05:00:00Z", "2026-12-07"), drink("2", SAM, 2000, "2026-12-07T15:00:00Z", "2026-12-07"),
+    drink("3", ME, 2000, "2026-12-08T05:00:00Z", "2026-12-08"), drink("4", SAM, 1500, "2026-12-08T15:00:00Z", "2026-12-08"),
+  ];
+  // 08:00 on the 9th in Sydney is 21:00 on the 8th in London: Sam can still make the 8th.
+  const model = buildModel({
+    pact: pactFixture({ recentFrom: "2026-12-07", members, days, entries }),
+    outbox: [], memberId: ME, now: new Date("2026-12-08T21:00:00Z"), deviceTz: "Australia/Sydney",
+  });
+  assert.equal(model.teamStreak, 7);
 });

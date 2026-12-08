@@ -3,7 +3,7 @@ import { CONFIG } from "../config.js";
 import { createApi } from "./api.js";
 import { createAuth } from "./auth.js";
 import { parseJoinHash } from "./logic.js";
-import { STORAGE_KEY_NAME, createStore, loadSaved, persist, persistedChanged, readSavedSession } from "./store.js";
+import { STORAGE_KEY_NAME, createStore, loadSaved, persist, persistedChanged } from "./store.js";
 import { createSync } from "./sync.js";
 import { createAccount } from "./ui/account.js";
 import { detectPlatform, h, toast } from "./ui/dom.js";
@@ -68,7 +68,7 @@ function start() {
   const store = createStore(loadSaved());
   let storageWarned = false;
   store.subscribe((state, prev) => {
-    if (!persistedChanged(state, prev) || persist(state) || storageWarned) return;
+    if (!persistedChanged(state, prev) || persist(state, localStorage, prev) || storageWarned) return;
     storageWarned = true;
     toast("This browser is blocking storage, so you'll need to log in again next time.");
   });
@@ -85,6 +85,8 @@ function start() {
   const ctx = Object.freeze({
     api, auth, store, sync, platform,
     installPrompt: () => installPrompt,
+    // Chrome's install question can be asked only once.
+    usedInstallPrompt: () => { installPrompt = null; },
     inviteUrl: (code) => `${location.origin}${location.pathname}#join=${code}`,
   });
 
@@ -123,15 +125,13 @@ function start() {
   });
   store.subscribe(route);
 
-  // Another tab (or the installed app) logged in, logged out or renewed the login.
+  // Another tab (or the installed app) logged in or out, renewed the login, or queued a drink.
   window.addEventListener("storage", (evt) => {
     if (evt.key !== STORAGE_KEY_NAME) return;
-    const saved = readSavedSession();
-    const current = store.get().session;
-    if (!saved && current) sync.signOut(null);
-    else if (saved && !current) sync.adopt(saved);
-    else if (saved && current && saved.userId !== current.userId) sync.adopt(saved);
-    else if (saved && current && saved.refreshToken !== current.refreshToken) store.set({ session: saved });
+    const before = store.get().session;
+    sync.takeSaved(loadSaved());
+    const after = store.get().session;
+    if (before && after && before.userId !== after.userId) toast("You logged in to another account in a different tab.");
   });
   window.addEventListener("hashchange", () => noteInviteInAddress());
   // Coming back to the app: show the right date and pace at once, not at the next minute tick.

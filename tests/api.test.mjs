@@ -109,7 +109,7 @@ test("each method calls its database function with the arguments that function e
     [(api) => api.removeMember("member-2"), "wp_remove_member", { p_member: "member-2" }],
     [(api) => api.logDrink({ ...drink, goalMl: 2000, opId: "not-sent" }), "wp_log_drink", { p_id: "drink-1", p_ml: 250, p_at: drink.at, p_day: drink.day }],
     [(api) => api.removeDrink("drink-1"), "wp_remove_drink", { p_id: "drink-1" }],
-    [(api) => api.updateMember({ name: "Mars W", goalMl: 2500, tz: "UTC" }), "wp_update_member", { p_name: "Mars W", p_goal_ml: 2500, p_tz: "UTC" }],
+    [(api) => api.updateMember({ name: "Mars W", goalMl: 2500, tz: "UTC", day: "2026-11-11" }), "wp_update_member", { p_name: "Mars W", p_goal_ml: 2500, p_tz: "UTC", p_day: "2026-11-11" }],
     [(api) => api.sendNudge("member-2"), "wp_send_nudge", { p_to: "member-2" }],
     [(api) => api.clearNudge(), "wp_clear_nudge", {}],
     [(api) => api.deleteAccount(), "wp_delete_account", {}],
@@ -299,6 +299,59 @@ test("a refused renewal with the same login still saved means the login is over"
   assert.equal(h.saved.refreshToken, "refresh-1");
 });
 
+test("a token refused after someone else logged in is not renewed or sent again as them", async () => {
+  const someoneElse = session({ userId: "user-2", accessToken: "access-other", refreshToken: "refresh-other" });
+  const h = harness({
+    respond: (_call, _index, state) => {
+      state.saved = someoneElse; // the account changed while the request was on its way
+      return expiredToken();
+    },
+  });
+  await assert.rejects(h.api.logDrink({ id: "d1", ml: 250, at: "2026-11-11T12:00:00Z", day: "2026-11-11" }), failsWith("network"));
+  assert.deepEqual(h.calls.map((c) => c.bearer), ["Bearer access-1"], "never sent with the other person's login");
+  assert.deepEqual(h.renewals, []);
+});
+
+test("renewals for two different people are not shared", async () => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const other = session({ userId: "user-2", accessToken: "access-o", refreshToken: "refresh-o", expiresAt: NOW });
+  const otherRenewed = session({ userId: "user-2", accessToken: "access-o2", refreshToken: "refresh-o2", expiresAt: NOW + 120 * MINUTE });
+  const h = harness({
+    login: session({ expiresAt: NOW }),
+    refresh: async (token) => {
+      if (token === "refresh-1") {
+        await gate;
+        return RENEWED;
+      }
+      return otherRenewed;
+    },
+  });
+  const first = h.api.clearNudge().catch(() => {});
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  h.saved = other; // someone else logs in while the first renewal is still on its way
+  await h.api.leave();
+  release();
+  await first;
+  assert.deepEqual(h.renewals, ["refresh-1", "refresh-o"]);
+  assert.deepEqual(h.calls.map((c) => c.bearer), ["Bearer access-o2", "Bearer access-2"]);
+});
+
+test("a renewal that comes back after the same person logged in again keeps the new login", async () => {
+  const fresh = session({ accessToken: "access-9", refreshToken: "refresh-9", expiresAt: NOW + 60 * MINUTE });
+  const h = harness({
+    login: session({ expiresAt: NOW }),
+    refresh: async (_token, state) => {
+      state.saved = fresh; // logged out and back in elsewhere while this renewal was on its way
+      return RENEWED;
+    },
+  });
+  await h.api.clearNudge();
+  assert.deepEqual(h.stored, [], "the older login's renewal is not saved over the new one");
+  assert.equal(h.saved, fresh);
+  assert.deepEqual(h.calls.map((c) => c.bearer), ["Bearer access-9"]);
+});
+
 test("logging out while a renewal is on its way does not bring the login back", async () => {
   const h = harness({
     login: session({ expiresAt: NOW }),
@@ -469,8 +522,24 @@ test("a struggling server reads as busy, which means try again later", async () 
   await assert.rejects(answering(400, { message: "wp_busy" }).clearNudge(), failsWith("busy"));
 });
 
+test("a function the server cannot find right now is tried again later, as during an update", async () => {
+  await assert.rejects(answering(404, { code: "PGRST202", message: "Could not find the function" }).clearNudge(), failsWith("busy"));
+  await assert.rejects(answering(404, null).clearNudge(), failsWith("busy"));
+});
+
+test("an answer that stalls halfway is given up on and reads as offline", async () => {
+  const stalled = harness({
+    timeoutMs: 20,
+    respond: (call) => ({
+      ok: true,
+      status: 200,
+      json: () => new Promise((_, reject) => call.init.signal.addEventListener("abort", () => reject(new Error("aborted")))),
+    }),
+  });
+  await assert.rejects(stalled.api.getPact(WINDOW), failsWith("network"));
+});
+
 test("unexpected refusals are not retried, and say what the server said", async () => {
-  await assert.rejects(answering(404, null).clearNudge(), failsWith("server"));
   await assert.rejects(answering(400, { message: 42 }).clearNudge(), failsWith("server"));
   await assert.rejects(answering(400, { message: "something else" }).clearNudge(), (e) => {
     assert.deepEqual([e.code, e.detail], ["server", "something else"]);

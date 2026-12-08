@@ -3,6 +3,9 @@ import { fmtInput, parseAmount } from "../logic.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const TOAST_MS = 3200;
+const TOAST_ACTION_MS = 6000; // longer when there is a button to reach
+// Apps that open links in their own built-in browser, where "Add to Home Screen" is missing.
+const IN_APP_BROWSER = /FBAN|FBAV|FB_IAB|Instagram|Line\/|Snapchat|TikTok|musical_ly|WhatsApp|Twitter|LinkedInApp|GSA\//i;
 const COUNT_MS = 700;
 
 export const reducedMotion = () =>
@@ -41,7 +44,8 @@ export function detectPlatform(nav = navigator, win = window) {
   // iPads report themselves as Macs; a touch screen gives them away.
   const isIOS = !isAndroid && (/iPad|iPhone|iPod/.test(ua) || (nav.platform === "MacIntel" && nav.maxTouchPoints > 1));
   const isStandalone = win.matchMedia("(display-mode: standalone)").matches || nav.standalone === true;
-  return Object.freeze({ isIOS, isAndroid, isMobile: isIOS || isAndroid, isStandalone });
+  const isInApp = IN_APP_BROWSER.test(ua);
+  return Object.freeze({ isIOS, isAndroid, isMobile: isIOS || isAndroid, isStandalone, isInApp });
 }
 
 // Where each counting number stands: the value it is heading to, the value on screen, and its frame.
@@ -113,6 +117,20 @@ export function openSheet(dialog) {
     dialog.remove();
   };
   dialog.addEventListener("close", dismiss);
+  // A tap on the dimmed page around the sheet closes it. Such taps land on the dialog
+  // itself, outside its box; taps on its own padding land inside the box. The press must
+  // start outside too, so a finger that slips off a field mid-typing does not close it.
+  const outside = (evt) => {
+    if (evt.target !== dialog) return false;
+    const box = dialog.getBoundingClientRect();
+    return evt.clientX < box.left || evt.clientX > box.right || evt.clientY < box.top || evt.clientY > box.bottom;
+  };
+  let pressedOutside = false;
+  dialog.addEventListener("pointerdown", (evt) => { pressedOutside = outside(evt); });
+  dialog.addEventListener("click", (evt) => {
+    if (pressedOutside && outside(evt)) dismiss();
+    pressedOutside = false;
+  });
   document.body.append(dialog);
   dialog.showModal();
   return dismiss;
@@ -127,22 +145,49 @@ export function closeSheets() {
 }
 
 let toastTimer = 0;
-export function toast(message) {
+let toastAction = null; // the button showing right now, and until when it stays
+
+function hideToast(el) {
+  clearTimeout(toastTimer);
+  toastAction = null;
+  if (typeof el.hidePopover === "function" && el.matches(":popover-open")) el.hidePopover();
+  el.hidden = true;
+}
+
+/** Takes any message, and its button, off the screen. */
+export function clearToast() {
+  const el = document.getElementById("toast");
+  if (el) hideToast(el);
+}
+
+/**
+ * A short message at the bottom of the screen, optionally with one button (like Undo).
+ * @param {string} message
+ * @param {{ label: string, run: () => void }} [action]
+ * @param {{ keepAction?: boolean }} [options] keepAction: news about the same moment (the goal
+ *   reached by the drink just added) keeps the button still showing, rather than taking it away.
+ *   Anything else replaces it, so a button never sits under a message it does not belong to.
+ */
+export function toast(message, action, { keepAction = false } = {}) {
   const el = document.getElementById("toast");
   if (!el) return;
-  // Shown as a popover where supported, so it sits above an open settings sheet.
-  const layered = typeof el.showPopover === "function";
-  el.textContent = message;
+  const kept = !action && keepAction && toastAction && toastAction.until > Date.now() ? toastAction : null;
+  const shown = action || (kept && kept.action);
+  const button = shown && h("button", {
+    type: "button", class: "toast-btn", text: shown.label,
+    onClick: () => { hideToast(el); shown.run(); },
+  });
+  el.replaceChildren(h("span", { text: message }), button || "");
   el.hidden = false;
-  if (layered) {
+  // Shown as a popover where supported, so it sits above an open settings sheet.
+  if (typeof el.showPopover === "function") {
     if (el.matches(":popover-open")) el.hidePopover();
     el.showPopover();
   }
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => {
-    if (layered && el.matches(":popover-open")) el.hidePopover();
-    el.hidden = true;
-  }, TOAST_MS);
+  const showFor = action ? TOAST_ACTION_MS : Math.max(TOAST_MS, kept ? kept.until - Date.now() : 0);
+  toastAction = shown ? { action: shown, until: Date.now() + showFor } : null;
+  toastTimer = setTimeout(() => hideToast(el), showFor);
 }
 
 /**

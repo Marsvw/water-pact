@@ -1,5 +1,6 @@
 // Talks to the shared database through its wp_* functions (Supabase REST), as the
 // logged-in person. Every answer is checked before the app uses it.
+import { readJson } from "./http.js";
 
 /**
  * @typedef {{ id: string, ml: number, at: string, day: string }} Drink
@@ -55,6 +56,13 @@ function toEntry(e) {
   return ok ? { id: e.id, member_id: e.member_id, ml: e.ml, goal_ml: e.goal_ml, at: e.at, day: e.day } : null;
 }
 
+/**
+ * Whether a failed call is worth sending again later. 404: the function is missing for a
+ * moment, as while a new version of the database functions is being installed.
+ */
+const retryLater = (status, message) =>
+  message === "wp_busy" || status >= 500 || status === 404 || RETRY_LATER_STATUS.has(status);
+
 const keep = (list, convert) => (Array.isArray(list) ? list.map(convert).filter(Boolean) : []);
 
 function toPact(body) {
@@ -93,14 +101,18 @@ function toInvite(body) {
 export function createApi({ url, key, auth, getSession, setSession, fetchImpl, timeoutMs = DEFAULT_TIMEOUT_MS, now = Date.now }) {
   const doFetch = fetchImpl ?? ((...args) => globalThis.fetch(...args));
   const endpoint = `${url.replace(/\/+$/, "")}/rest/v1/rpc/`;
-  let renewing = null; // the renewal in progress, shared by every call waiting on it
+  const renewing = new Map(); // userId -> the renewal in progress, shared by every call for that login
 
   async function renewOnce(session) {
     try {
       const next = await auth.refresh(session.refreshToken);
       const current = getSession();
       // Logged out or switched account while waiting: leave the saved login alone.
-      if (current && current.userId === session.userId) setSession(next);
+      if (current && current.userId === session.userId) {
+        // Renewed, or logged in again, elsewhere meanwhile: that newer login stands.
+        if (current.refreshToken !== session.refreshToken) return current;
+        setSession(next);
+      }
       return next;
     } catch (e) {
       const current = getSession();
@@ -113,8 +125,10 @@ export function createApi({ url, key, auth, getSession, setSession, fetchImpl, t
   }
 
   function renew(session) {
-    if (!renewing) renewing = renewOnce(session).finally(() => { renewing = null; });
-    return renewing;
+    if (!renewing.has(session.userId)) {
+      renewing.set(session.userId, renewOnce(session).finally(() => renewing.delete(session.userId)));
+    }
+    return renewing.get(session.userId);
   }
 
   async function bearer() {
@@ -124,16 +138,22 @@ export function createApi({ url, key, auth, getSession, setSession, fetchImpl, t
     return (await renew(session)).accessToken;
   }
 
+  /**
+   * Sends one call and reads its answer. The time limit covers the whole answer, so one
+   * that stalls halfway cannot hold up everything queued behind it.
+   * @returns {Promise<{ res: Response, body: any }>} body is null when the answer is not JSON
+   */
   async function request(fn, args, token) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      return await doFetch(endpoint + fn, {
+      const res = await doFetch(endpoint + fn, {
         method: "POST",
         headers: { apikey: key, Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: JSON.stringify(args),
         signal: controller.signal,
       });
+      return { res, body: await readJson(res, controller.signal) };
     } catch {
       throw new ApiError("network");
     } finally {
@@ -143,27 +163,22 @@ export function createApi({ url, key, auth, getSession, setSession, fetchImpl, t
 
   /** @param {{ signedIn?: boolean }} [options] signedIn false calls with no login (the invite peek) */
   async function rpc(fn, args, { signedIn = true } = {}) {
-    let res = await request(fn, args, signedIn ? await bearer() : key);
+    const caller = signedIn ? getSession() : null;
+    let { res, body } = await request(fn, args, signedIn ? await bearer() : key);
     if (res.status === 401 && signedIn) {
       // The server says the token ran out before the clock here did. Renew once and retry.
       const session = getSession();
       if (!session) throw new ApiError("wp_auth");
-      res = await request(fn, args, (await renew(session)).accessToken);
+      // Someone else logged in meanwhile: this call was theirs to make, not the new person's.
+      if (!caller || session.userId !== caller.userId) throw new ApiError("network");
+      ({ res, body } = await request(fn, args, (await renew(session)).accessToken));
     }
     if (res.status === 401 || res.status === 403) throw new ApiError("wp_auth");
-
-    let body = null;
-    try {
-      body = await res.json();
-    } catch {
-      body = null;
-    }
     if (res.ok) return body;
 
     const message = isObject(body) && typeof body.message === "string" ? body.message : "";
     if (REFUSALS.has(message)) throw new ApiError(message);
-    const retryLater = message === "wp_busy" || res.status >= 500 || RETRY_LATER_STATUS.has(res.status);
-    throw new ApiError(retryLater ? "busy" : "server", message);
+    throw new ApiError(retryLater(res.status, message) ? "busy" : "server", message);
   }
 
   return Object.freeze({
@@ -191,8 +206,9 @@ export function createApi({ url, key, auth, getSession, setSession, fetchImpl, t
 
     removeDrink: (id) => rpc("wp_remove_drink", { p_id: id }),
 
-    updateMember: ({ name, goalMl, tz }) =>
-      rpc("wp_update_member", { p_name: name, p_goal_ml: goalMl, p_tz: tz }),
+    /** day: today's date on this phone, so a changed goal applies to the day the phone shows. */
+    updateMember: ({ name, goalMl, tz, day = null }) =>
+      rpc("wp_update_member", { p_name: name, p_goal_ml: goalMl, p_tz: tz, p_day: day }),
 
     sendNudge: (toMemberId) => rpc("wp_send_nudge", { p_to: toMemberId }),
 

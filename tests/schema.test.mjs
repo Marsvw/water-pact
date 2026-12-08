@@ -15,7 +15,7 @@ const today = () => now().slice(0, 10);
 const daysAgo = (n) => new Date(Date.now() - n * 86400000).toISOString().slice(0, 10);
 const UNUSED_CODE = "ABCDEFGHJK";
 const ROLES = ["anon", "authenticated"];
-const TABLES = ["drinks", "members", "pacts"];
+const TABLES = ["drinks", "goal_changes", "members", "pacts", "removed_drinks"];
 
 // Every public function, with arguments it would accept from a signed-in person.
 const CALLS = {
@@ -27,7 +27,7 @@ const CALLS = {
   wp_remove_member: { p_member: randomUUID() },
   wp_log_drink: { p_id: randomUUID(), p_ml: 250, p_at: now(), p_day: today() },
   wp_remove_drink: { p_id: randomUUID() },
-  wp_update_member: { p_name: "Mars", p_goal_ml: 2000, p_tz: "UTC" },
+  wp_update_member: { p_name: "Mars", p_goal_ml: 2000, p_tz: "UTC", p_day: null },
   wp_send_nudge: { p_to: randomUUID() },
   wp_clear_nudge: {},
   wp_delete_account: {},
@@ -95,7 +95,7 @@ test("neither API role can read the tables or call the private helpers directly"
   for (const role of ROLES) for (const h of helpers) await denied(asRole(db, role, `select water_pact.${h.proname}(${Array(h.pronargs).fill("null").join(", ")})`));
 });
 
-test("row level security is on for all three tables", async () => {
+test("row level security is on for every table", async () => {
   const tables = await rows(db,
     "select c.relname, c.relrowsecurity from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'water_pact' and c.relkind = 'r' order by 1");
   assert.deepEqual(tables, TABLES.map((relname) => ({ relname, relrowsecurity: true })));
@@ -130,7 +130,7 @@ test("setup rejects bad names and goals", async () => {
 });
 
 test("a bad time zone becomes UTC", async () => {
-  for (const p_tz of [null, "", "Not a zone!", "'; drop table x; --", "x".repeat(65)]) {
+  for (const p_tz of [null, "", "Not a zone!", "'; drop table x; --", "x".repeat(65), "Foo/Bar", "Mars/Olympus_Mons"]) {
     const userId = await newUser(db);
     await rpc(db, "wp_setup", { p_name: "Mars", p_goal_ml: 2000, p_tz }, userId);
     assert.equal((await getPact(db, userId)).members[0].tz, "UTC", `time zone ${JSON.stringify(p_tz)}`);
@@ -403,7 +403,7 @@ test("retrying a drink that was already stored succeeds even on a full day", asy
   await log(db, mars.userId, { ml: 10, id: last });
 });
 
-test("a drink records the goal in force when it was logged", async () => {
+test("a past day keeps the goal in force then, while today follows a changed goal", async () => {
   const mars = await setUp(db, "Mars", 2000);
   const minutesAgo = (m) => new Date(Date.now() - m * 60000).toISOString();
   await log(db, mars.userId, { day: daysAgo(4), at: minutesAgo(4 * 1440) });
@@ -412,8 +412,8 @@ test("a drink records the goal in force when it was logged", async () => {
   await log(db, mars.userId, { ml: 200 });
   await log(db, mars.userId, { day: daysAgo(4), at: minutesAgo(4 * 1440 - 1) });
   const pact = await getPact(db, mars.userId);
-  assert.deepEqual(pact.entries.map((e) => [e.ml, e.goal_ml]), [[100, 2000], [200, 3000]]);
-  assert.deepEqual(pact.days.map((d) => [d.total_ml, d.goal_ml]), [[500, 3000]], "a day's goal is the one on its latest drink");
+  assert.deepEqual(pact.entries.map((e) => [e.ml, e.goal_ml]), [[100, 3000], [200, 3000]]);
+  assert.deepEqual(pact.days.map((d) => [d.total_ml, d.goal_ml]), [[500, 2000]], "a drink sent late keeps the goal that day already had");
 });
 
 test("logging a drink answers a nudge", async () => {
@@ -432,6 +432,43 @@ test("only the owner of a drink can remove it", async () => {
   assert.deepEqual((await getPact(db, mars.userId)).entries, []);
 });
 
+test("a drink taken back stays gone when a late copy of it arrives", async () => {
+  const mars = await setUp(db, "Mars");
+  const at = now();
+  const id = await log(db, mars.userId, { at });
+  await rpc(db, "wp_remove_drink", { p_id: id }, mars.userId);
+  // Another tab, or a retry, sends the same drink again after it was removed.
+  assert.deepEqual(await rpc(db, "wp_log_drink", { p_id: id, p_ml: 250, p_at: at, p_day: today() }, mars.userId), { ok: true, removed: true });
+  assert.deepEqual((await getPact(db, mars.userId)).entries, []);
+});
+
+test("only drinks that were really removed are remembered, and only for ten days", async () => {
+  const [mars, sam] = await pactOf(db, "Mars", "Sam");
+  const samsDrink = await log(db, sam.userId);
+  await rpc(db, "wp_remove_drink", { p_id: samsDrink }, mars.userId); // not Mars's to remove
+  await rpc(db, "wp_remove_drink", { p_id: randomUUID() }, mars.userId); // never logged
+  assert.equal(await count(db, "water_pact.removed_drinks", "member_id = $1", [mars.me]), 0);
+  assert.deepEqual(ids((await getPact(db, sam.userId)).entries), [samsDrink]);
+
+  const old = await log(db, mars.userId);
+  await rpc(db, "wp_remove_drink", { p_id: old }, mars.userId);
+  await asOwner(db, "update water_pact.removed_drinks set drink_at = now() - interval '11 days' where id = $1", [old]);
+  await rpc(db, "wp_remove_drink", { p_id: await log(db, mars.userId) }, mars.userId);
+  assert.equal(await count(db, "water_pact.removed_drinks", "id = $1", [old]), 0, "pruned once a copy would be refused anyway");
+  assert.equal(await count(db, "water_pact.removed_drinks", "member_id = $1", [mars.me]), 1);
+});
+
+test("a drink dated ahead by a fast clock is remembered for as long as a copy of it could be taken", async () => {
+  const mars = await setUp(db, "Mars");
+  const ahead = new Date(Date.now() + 36 * 3600 * 1000).toISOString();
+  const id = await log(db, mars.userId, { at: ahead });
+  await rpc(db, "wp_remove_drink", { p_id: id }, mars.userId);
+  // Ten days after it was removed, but the drink's own time is under nine days ago.
+  await asOwner(db, "update water_pact.removed_drinks set removed_at = now() - interval '10 days 1 hour' where id = $1", [id]);
+  await rpc(db, "wp_remove_drink", { p_id: await log(db, mars.userId) }, mars.userId);
+  assert.equal(await count(db, "water_pact.removed_drinks", "id = $1", [id]), 1);
+});
+
 // ---------- profile and nudges ----------
 test("a profile update changes name, goal and time zone for everyone in the pact", async () => {
   const [mars, sam] = await pactOf(db, "Mars", "Sam");
@@ -446,6 +483,9 @@ test("a profile update changes name, goal and time zone for everyone in the pact
   assert.deepEqual(await getPact(db, sam.userId), after);
   await rpc(db, "wp_update_member", { p_name: "Mars", p_goal_ml: 3000, p_tz: "Not a zone!" }, mars.userId);
   assert.equal(member(await getPact(db, mars.userId), mars).tz, "UTC");
+  // Looks like a zone but is not one: saved as UTC rather than failing the whole change.
+  await rpc(db, "wp_update_member", { p_name: "Mars", p_goal_ml: 3100, p_tz: "Foo/Bar" }, mars.userId);
+  assert.deepEqual([member(await getPact(db, mars.userId), mars)].map((m) => [m.goal_ml, m.tz]), [[3100, "UTC"]]);
 });
 
 test("a nudge lands on the friend with who sent it and when", async () => {
@@ -567,4 +607,169 @@ test("calls from different people at the same time each get their own answer", a
   assert.deepEqual(answers.map((a) => [a.me, a.pact_id, a.invite_code, names(a)]), people.map((p) => [p.me, p.pact.pact_id, p.code, names(p.pact)]));
   assert.deepEqual(answers.map((a) => a.entries.map((e) => [e.member_id, e.ml])), people.map((p, i) => [[p.me, 100 + i]]));
   assert.equal(new Set(answers.map((a) => a.me)).size, people.length);
+});
+
+test("names keep the zero-width joiners inside emoji and words", async () => {
+  const emoji = "Sam \u{1F469}‍\u{1F4BB}";
+  const word = "مهر‌ناز";
+  assert.deepEqual(names((await setUp(db, emoji)).pact), [emoji]);
+  assert.deepEqual(names((await setUp(db, word)).pact), [word]);
+});
+
+test("no-break and other wide spaces are spaces in a name too, so they cannot make a blank name", async () => {
+  assert.deepEqual(names((await setUp(db, "\u00A0Sam\u202F\u00A0Lee\u2007")).pact), ["Sam Lee"]);
+  for (const blank of ["\u00A0", "\u2007\u202F", "\u1680"]) {
+    await rejects(rpc(db, "wp_setup", { p_name: blank, p_goal_ml: 2000, p_tz: "UTC" }, await newUser(db)), "wp_invalid");
+  }
+});
+
+test("joiners at either end of a name are dropped, so a name of nothing but joiners is refused", async () => {
+  assert.deepEqual(names((await setUp(db, "\u200DSam\u200C ")).pact), ["Sam"]);
+  await rejects(rpc(db, "wp_setup", { p_name: "\u200D\u200C \u200D", p_goal_ml: 2000, p_tz: "UTC" }, await newUser(db)), "wp_invalid");
+});
+
+test("changing the goal changes it for today, so today is judged the same tomorrow, and not for yesterday", async () => {
+  const mars = await setUp(db, "Mars", 3000);
+  const day = (await rows(db, "select (now() at time zone 'Europe/Amsterdam')::date::text as d"))[0].d;
+  const yesterday = (await rows(db, "select ((now() at time zone 'Europe/Amsterdam')::date - 1)::text as d"))[0].d;
+  await rpc(db, "wp_update_member", { p_name: "Mars", p_goal_ml: 3000, p_tz: "Europe/Amsterdam" }, mars.userId);
+  await log(db, mars.userId, { ml: 2200, day });
+  await log(db, mars.userId, { ml: 500, day: yesterday });
+  await rpc(db, "wp_update_member", { p_name: "Mars", p_goal_ml: 2000, p_tz: "Europe/Amsterdam" }, mars.userId);
+  assert.deepEqual([await goalOf(mars, yesterday), await goalOf(mars, day)], [[3000, [3000]], [2000, [2000]]]);
+});
+
+const dayIn = async (offset) => (await rows(db, `select ((now() at time zone 'Europe/Amsterdam')::date + ${offset})::text as d`))[0].d;
+const hoursFromNow = (h) => new Date(Date.now() + h * 3600 * 1000).toISOString();
+const update = (person, goal, day, name = "Mars", d = db) =>
+  rpc(d, "wp_update_member", { p_name: name, p_goal_ml: goal, p_tz: "Europe/Amsterdam", ...(day === undefined ? {} : { p_day: day }) }, person.userId);
+/** The goal a day is judged against, as the phone is told: [from the day totals, from each drink of a recent day]. */
+async function goalOf(person, day, d = db) {
+  const older = await getPact(d, person.userId, { p_since: day, p_recent_from: await dayIn(3) });
+  const recent = await getPact(d, person.userId, { p_since: day, p_recent_from: day });
+  const total = older.days.find((x) => x.member_id === person.me && x.day === day);
+  const each = recent.entries.filter((e) => e.member_id === person.me && e.day === day).map((e) => e.goal_ml);
+  return [total ? total.goal_ml : null, [...new Set(each)]];
+}
+
+test("a drink sent late for an earlier day cannot change the goal that day is judged against", async () => {
+  const mars = await setUp(db, "Mars", 2000);
+  const yesterday = await dayIn(-1);
+  await log(db, mars.userId, { ml: 1500, day: yesterday, at: hoursFromNow(-20) });
+  await update(mars, 3000);
+  await log(db, mars.userId, { ml: 1000, day: yesterday, at: hoursFromNow(-19) });
+  assert.deepEqual(await goalOf(mars, yesterday), [2000, [2000]]);
+  assert.deepEqual(await goalOf(mars, await dayIn(0)), [null, []]);
+});
+
+test("today follows a changed goal, whatever goal the drinks were logged under", async () => {
+  const mars = await setUp(db, "Mars", 2000);
+  const today = await dayIn(0);
+  await log(db, mars.userId, { ml: 1500, day: today, at: hoursFromNow(-2) });
+  await update(mars, 3000);
+  await log(db, mars.userId, { ml: 250, day: today, at: hoursFromNow(-1) });
+  assert.deepEqual(await goalOf(mars, today), [3000, [3000]]);
+});
+
+test("a goal change counts from the phone's own today, even when the server's date has moved on", async () => {
+  const mars = await setUp(db, "Mars", 3000);
+  const phoneToday = await dayIn(-1);
+  await log(db, mars.userId, { ml: 1000, day: await dayIn(-2), at: hoursFromNow(-30) });
+  await log(db, mars.userId, { ml: 1000, day: phoneToday, at: hoursFromNow(-0.5) });
+  await update(mars, 2000, phoneToday);
+  assert.deepEqual(await goalOf(mars, phoneToday), [2000, [2000]]);
+  assert.deepEqual(await goalOf(mars, await dayIn(-2)), [3000, [3000]], "the day before keeps its goal");
+  // A date far from the server's is ignored: the change counts from the server's today.
+  await update(mars, 2500, "2001-01-01");
+  assert.deepEqual(await goalOf(mars, phoneToday), [2000, [2000]]);
+});
+
+test("a phone whose clock is days off cannot rewrite the goals of days already judged", async () => {
+  const mars = await setUp(db, "Mars", 2000);
+  await update(mars, 2500);
+  const twoDaysAgo = await dayIn(-2);
+  await log(db, mars.userId, { ml: 1000, day: twoDaysAgo, at: hoursFromNow(-48) });
+  await update(mars, 3000, await dayIn(-5));
+  assert.deepEqual(await goalOf(mars, twoDaysAgo), [2000, [2000]]);
+  assert.deepEqual(await rows(db, "select goal_ml from water_pact.goal_changes where member_id = $1 order by from_day", [mars.me]).then((r) => r.map((x) => x.goal_ml)), [2000, 3000], "the change counts from the server's today instead");
+});
+
+test("after a move to a time zone where the date is earlier, today still follows the goal as it is now", async () => {
+  const mars = await setUp(db, "Mars", 2000);
+  const today = await dayIn(0);
+  // Changed to 3000 where it was already tomorrow.
+  await asOwner(db, "update water_pact.members set goal_ml = 3000 where id = $1", [mars.me]);
+  await asOwner(db, "insert into water_pact.goal_changes (member_id, from_day, goal_ml) values ($1, $2::date + 1, 3000)", [mars.me, today]);
+  await log(db, mars.userId, { ml: 250, day: today });
+  await update(mars, 3000, today);
+  assert.deepEqual(await goalOf(mars, today), [3000, [3000]]);
+  assert.deepEqual(await goalOf(mars, await dayIn(-1)), [null, []]);
+});
+test("a change from a phone dated ahead still counts for the server's today, for the person's other phones", async () => {
+  const mars = await setUp(db, "Mars", 4000);
+  const today = await dayIn(0);
+  await log(db, mars.userId, { ml: 2000, day: today });
+  await update(mars, 3000, await dayIn(2));
+  await log(db, mars.userId, { ml: 250, day: today });
+  assert.deepEqual(await goalOf(mars, today), [3000, [3000]]);
+  assert.deepEqual(await goalOf(mars, await dayIn(-1)), [null, []]);
+});
+
+test("a rename or time-zone move with the same goal changes no day's goal, whatever date the phone is on", async () => {
+  const mars = await setUp(db, "Mars", 3000);
+  const twoDaysAgo = await dayIn(-2);
+  await log(db, mars.userId, { ml: 1600, day: twoDaysAgo, at: hoursFromNow(-48) });
+  await update(mars, 4000);
+  await update(mars, 4000, twoDaysAgo, "Marsha");
+  assert.deepEqual(await goalOf(mars, twoDaysAgo), [3000, [3000]]);
+});
+
+test("the latest change wins for every day from where it counts, and old history is pruned", async () => {
+  const mars = await setUp(db, "Mars", 2000);
+  await update(mars, 3000, await dayIn(1));
+  await update(mars, 2500, await dayIn(-1));
+  const today = await dayIn(0);
+  await log(db, mars.userId, { ml: 250, day: today });
+  assert.deepEqual(await goalOf(mars, today), [2500, [2500]]);
+  await asOwner(db, "insert into water_pact.goal_changes (member_id, from_day, goal_ml) values ($1, current_date - 300, 1000), ($1, current_date - 200, 1100)", [mars.me]);
+  await update(mars, 2600);
+  const left = await rows(db, "select goal_ml from water_pact.goal_changes where member_id = $1 and from_day < current_date - 120", [mars.me]);
+  assert.deepEqual(left.map((r) => r.goal_ml), [1100], "only the change in force at the edge of the history is kept");
+});
+
+test("changes that wait on a move refresh the pact the person is in by then", async () => {
+  for (const fn of ["wp_update_member(text,integer,text,date)", "wp_remove_drink(uuid)", "wp_send_nudge(uuid)", "wp_clear_nudge()", "wp_log_drink(uuid,integer,timestamptz,date)"]) {
+    const src = (await rows(db, `select pg_get_functiondef('public.${fn}'::regprocedure) as d`))[0].d;
+    assert.ok(!src.includes("touch(v_member.pact_id)"), `${fn} touches the pact read before it waited`);
+  }
+});
+
+test("a nudge and deleting an account take people's rows lowest id first, like removing someone", async () => {
+  const nudge = (await rows(db, "select pg_get_functiondef('public.wp_send_nudge(uuid)'::regprocedure) as d"))[0].d;
+  const hold = (await rows(db, "select pg_get_functiondef('water_pact.hold_sender(uuid)'::regprocedure) as d"))[0].d;
+  assert.ok(hold.includes("for key share"), "the sender's row is held only as the nudged_by check needs");
+  assert.ok(nudge.indexOf("hold_sender") > 0 && nudge.lastIndexOf("hold_sender") < nudge.indexOf("update water_pact.members"), "both rows are held before the nudge is saved");
+  const del = (await rows(db, "select pg_get_functiondef('public.wp_delete_account()'::regprocedure) as d"))[0].d;
+  assert.ok(del.indexOf("order by id for update") > 0 && del.indexOf("order by id for update") < del.indexOf("update water_pact.members"));
+});
+
+test("upgrading from version 3.0 keeps each earlier day's goal and has today follow the goal as it is now", async () => {
+  const v30 = execFileSync("git", ["show", "a177436bf6ecc7f43b05fb2bd788d5195f2543fc:supabase/schema.sql"], { cwd: REPO, encoding: "utf8" });
+  const d = await createDatabase({ schemaSql: v30 });
+  const mars = await setUp(d, "Mars", 2000);
+  const yesterday = await dayIn(-1);
+  await rpc(d, "wp_log_drink", { p_id: randomUUID(), p_ml: 1000, p_at: hoursFromNow(-20), p_day: yesterday }, mars.userId);
+  await rpc(d, "wp_update_member", { p_name: "Mars", p_goal_ml: 3000, p_tz: "Europe/Amsterdam" }, mars.userId);
+  await d.exec(await v3Sql());
+  await d.exec(await v3Sql());
+  assert.equal(await count(d, "water_pact.goal_changes", "member_id = $1", [mars.me]), 1, "applied twice, recorded once");
+  assert.deepEqual(await goalOf(mars, yesterday, d), [2000, [2000]]);
+  await log(d, mars.userId, { ml: 250 });
+  assert.deepEqual(await goalOf(mars, await dayIn(0), d), [3000, [3000]]);
+});
+
+test("removing someone takes the members' rows before the pact's, the same order every other change uses", async () => {
+  const src = (await rows(db, "select pg_get_functiondef('public.wp_remove_member(uuid)'::regprocedure) as d"))[0].d;
+  const lockAt = src.indexOf("for update");
+  assert.ok(lockAt > 0 && lockAt < src.indexOf("water_pact.move_member("), "member rows are locked before anything touches the pact");
 });

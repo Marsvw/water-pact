@@ -79,7 +79,16 @@ npm run icons   # regenerate the icon PNGs
   roughly a litre per hour of weekly exercise, spread over the week. The weight
   typed in is used for the sum only and never saved or sent.
 - `js/sync.js` queues changes made offline and sends them when the connection
-  returns. Drinks carry a phone-generated id, so a retry never double-logs.
+  returns. Drinks carry a phone-generated id, so a retry never double-logs. A busy
+  server never costs a drink: a change is only given up on after a full day of
+  busy answers. Drinks still waiting at logout stay on the phone and are sent
+  when the same person logs in again; someone else logging in drops them. Two
+  tabs open at once join their queues, and each remembers the changes it has
+  sent, so neither loses nor repeats the other's drinks.
+- Every drink added shows "Added 250 ml" with an Undo button, and each of your
+  own drinks in today's list has a × to remove it.
+- A changed goal counts from today on. Earlier days stay judged against the goal
+  they had, so a drink that syncs late never changes how an earlier day went.
 - `sw.js` caches the app's own files so it opens without a connection.
 - iPhones keep a home-screen app's storage separate from Safari's. Someone who
   signed up in the browser and installed afterwards just logs in again in the

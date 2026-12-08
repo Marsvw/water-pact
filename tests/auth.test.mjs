@@ -113,7 +113,7 @@ test("the platform's own fetch is used when none is supplied", async (t) => {
 
 // ---------- reading a session ----------
 
-test("a session answer becomes the app's session, with the expiry in milliseconds", async () => {
+test("a session answer becomes the app's session, its lifetime counted on this device's clock", async () => {
   for (const call of [(a) => a.signUp(CREDENTIALS), (a) => a.signIn(CREDENTIALS), (a) => a.refresh("refresh-0")]) {
     const { auth } = authAnswering(() => jsonResponse(200, sessionBody()));
     assert.deepEqual(await call(auth), {
@@ -121,9 +121,20 @@ test("a session answer becomes the app's session, with the expiry in millisecond
       email: "mars@example.test",
       accessToken: "access-1",
       refreshToken: "refresh-1",
-      expiresAt: 1800000000 * 1000,
+      expiresAt: NOW + 3600 * 1000,
     });
   }
+});
+
+test("a phone whose clock is far off still sees a fresh login as fresh", async () => {
+  // The server's own expiry time would already be past on a clock an hour fast.
+  const { auth } = authAnswering(() => jsonResponse(200, sessionBody({ expires_at: Math.floor(NOW / 1000) - 60, expires_in: 3600 })));
+  assert.equal((await auth.signIn(CREDENTIALS)).expiresAt, NOW + 3600 * 1000);
+});
+
+test("an answer with only an expiry time uses it", async () => {
+  const { auth } = authAnswering(() => jsonResponse(200, sessionBody({ expires_in: undefined })));
+  assert.equal((await auth.signIn(CREDENTIALS)).expiresAt, 1800000000 * 1000);
 });
 
 test("without an expiry time, the lifetime is counted from now", async () => {
@@ -323,4 +334,25 @@ test("an AuthError carries its code and any detail", () => {
   assert.ok(error instanceof Error);
   assert.deepEqual([error.name, error.code, error.message, error.detail], ["AuthError", "busy", "busy", "503 from the gateway"]);
   assert.equal(new AuthError("network").detail, "");
+});
+
+test("an answer that stalls halfway is given up on and reads as offline", async () => {
+  const { auth } = authAnswering(
+    (_url, init) => ({
+      ok: true,
+      status: 200,
+      json: () => new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(new Error("aborted")))),
+    }),
+    { timeoutMs: 20 },
+  );
+  await assert.rejects(auth.signIn(CREDENTIALS), failsWith("network"));
+});
+
+test("signing up with an email that already has an account says so, even when the server hides it", async () => {
+  // With email confirmation on, Supabase answers a taken address with a look-alike user and no session.
+  const hidden = { id: "fake-user", email: CREDENTIALS.email, identities: [], user_metadata: {} };
+  await assert.rejects(refused(200, hidden).signUp(CREDENTIALS), failsWith("email_taken"));
+  await assert.rejects(refused(200, { user: hidden }).signUp(CREDENTIALS), failsWith("email_taken"));
+  await assert.rejects(refused(422, { code: 422, error_code: "user_already_exists", msg: "User already registered" }).signUp(CREDENTIALS), failsWith("email_taken"));
+  await assert.rejects(refused(200, { id: "new-user", identities: [{ id: "i" }] }).signUp(CREDENTIALS), failsWith("confirm_email"));
 });

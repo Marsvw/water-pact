@@ -1,5 +1,6 @@
 // The glass: fills with water as the day goes on. Full to the faint line means the
 // goal is met; a small marker on the side shows where the drinker should be by now.
+import { isGoalMet } from "../logic.js";
 import { reducedMotion, svg } from "./dom.js";
 
 // Geometry in SVG user units (viewBox 0 0 120 160).
@@ -66,7 +67,7 @@ export function createVessel() {
 
   function paint({ totalMl, goalMl, expectedMl, showPace }) {
     water.style.transform = `translateY(${levelY(totalMl, goalMl)}px)`;
-    root.classList.toggle("is-done", totalMl >= goalMl);
+    root.classList.toggle("is-done", isGoalMet(totalMl, goalMl));
     const paceOn = showPace && expectedMl > 0 && expectedMl < goalMl;
     pace.style.display = paceOn ? "" : "none";
     if (paceOn) {

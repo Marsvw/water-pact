@@ -17,9 +17,14 @@ export const LIMITS = Object.freeze({
   nameMax: 24,
 });
 
-// Control and zero-width/direction characters, which could make one name pass for another.
-const INVISIBLE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2060-\u2064\uFEFF]/g;
+// Control, zero-width space and direction characters, which could make one name pass for another.
+// The zero-width joiners (U+200C, U+200D) stay: emoji and some scripts need them.
+const INVISIBLE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u00AD\u200B\u200E\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/g;
+// Joiners only join: at either end of a name they show nothing.
+const EDGE_JOINERS = /^[\s\u200C\u200D]+|[\s\u200C\u200D]+$/g;
 const PACE_SLACK = 0.05;
+// Each drink is rounded to whole ml on its own, so 2 x 32 oz comes to 1 ml under 64 oz.
+const GOAL_SLACK_ML = 5;
 const BEHIND_STEP_ML = 50;
 const pad2 = (n) => String(n).padStart(2, "0");
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
@@ -57,7 +62,22 @@ export function parseAmount(raw, unit, minMl, maxMl) {
 }
 
 export function cleanName(raw) {
-  return String(raw ?? "").replace(INVISIBLE, "").replace(/\s+/g, " ").trim().slice(0, LIMITS.nameMax);
+  const clean = String(raw ?? "").replace(INVISIBLE, "").replace(/\s+/g, " ").replace(EDGE_JOINERS, "");
+  // Cut by character, as the database counts, so an emoji is never split in half.
+  return Array.from(clean).slice(0, LIMITS.nameMax).join("");
+}
+
+/**
+ * "0.4 and 101 oz": the limits for an error message, rounded inwards, so typing
+ * either number shown is accepted.
+ */
+export function fmtRange(minMl, maxMl, unit, locale) {
+  const step = (ml) => (unit === "oz" && toUnit(ml, unit) < 10 ? 10 : 1);
+  const lo = Math.ceil(toUnit(minMl, unit) * step(minMl)) / step(minMl);
+  const hi = Math.floor(toUnit(maxMl, unit) * step(maxMl)) / step(maxMl);
+  // No thousands separator: typed back in, "8,000" would read as 8.
+  const show = (n) => n.toLocaleString(locale, { useGrouping: false });
+  return `${show(lo)} and ${show(hi)} ${unit}`;
 }
 
 // ---------- codes ----------
@@ -134,14 +154,6 @@ export function keyToDate(key) {
   return new Date(y, m - 1, d);
 }
 
-/** `count` Monday-to-Sunday weeks of day keys, the last one containing `todayKey`. */
-export function calendarWeeks(todayKey, count) {
-  const weekday = new Date(keyToUtc(todayKey)).getUTCDay(); // 0 = Sunday
-  const monday = shiftKey(todayKey, -((weekday + 6) % 7));
-  return Array.from({ length: count }, (_, w) =>
-    Array.from({ length: 7 }, (_, d) => shiftKey(monday, (w - (count - 1)) * 7 + d)));
-}
-
 // ---------- pace ----------
 
 /** How much of the drinking day (8am to 10pm) has passed, from 0 to 1. */
@@ -150,8 +162,11 @@ export const paceFraction = (hours) =>
 
 export const expectedMl = (goalMl, hours) => goalMl * paceFraction(hours);
 
+/** Whether a day's total reaches its goal, allowing for amounts rounded to whole ml. */
+export const isGoalMet = (totalMl, goalMl) => totalMl >= goalMl - GOAL_SLACK_ML;
+
 export function paceStatus(totalMl, goalMl, hours) {
-  if (totalMl >= goalMl) return { kind: "done", behindMl: 0 };
+  if (isGoalMet(totalMl, goalMl)) return { kind: "done", behindMl: 0 };
   const expected = expectedMl(goalMl, hours);
   if (totalMl === 0 && expected === 0) return { kind: "idle", behindMl: 0 };
   if (totalMl >= expected - goalMl * PACE_SLACK) return { kind: "pace", behindMl: 0 };

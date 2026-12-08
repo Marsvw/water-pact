@@ -1,11 +1,12 @@
-// Today's shared log, the streak tiles and the four-week calendar.
-import { fmtAmount, keyToDate } from "../logic.js";
+// Today's shared log, and the streak in one line.
+import { fmtAmount } from "../logic.js";
 import { fmtTime, h } from "./dom.js";
 
 const displayName = (person) => (person.isMe ? "You" : person.name);
+const days = (n) => (n === 1 ? "1 day" : `${n} days`);
 
 /**
- * @param {{ list: HTMLElement, empty: HTMLElement, model: object, unit: string, memberId: string, onRemove: (id: string) => void }} args
+ * @param {{ list: HTMLElement, empty: HTMLElement, model: object, unit: string, memberId: string, onRemove: (entry: object) => void }} args
  */
 export function renderFeed({ list, empty, model, unit, memberId, onRemove }) {
   const people = new Map(model.people.map((p) => [p.id, p]));
@@ -18,67 +19,25 @@ export function renderFeed({ list, empty, model, unit, memberId, onRemove }) {
       h("span", { class: "who", text: person ? displayName(person) : "Someone" }),
       h("span", { class: "amt", text: amount }),
       h("span", { class: "time", text: entry.pending ? "Saving…" : fmtTime(entry.at) }),
+      // Only your own drinks can be taken back; the space keeps the columns lined up.
       mine
         ? h("button", {
           type: "button", class: "remove", text: "×",
           "aria-label": `Remove ${amount} at ${fmtTime(entry.at)}`,
-          onClick: () => onRemove(entry.id),
+          onClick: () => onRemove(entry),
         })
-        : h("span", { "aria-hidden": "true" })); // keeps the columns lined up
+        : h("span", { "aria-hidden": "true" }));
   });
   list.replaceChildren(...rows);
   empty.hidden = rows.length > 0;
 }
 
-function streakTile(count, label, isTeam = false) {
-  return h("div", { class: `tile${isTeam ? " is-team" : ""}` },
-    h("span", { class: "tile-num", text: String(count) }),
-    h("span", { class: "tile-label", text: label }));
-}
-
-function dayCell(day, names) {
-  if (day.isFuture) return h("div", { class: "day is-future", "aria-hidden": "true" });
-  const date = keyToDate(day.key);
-  const when = date.toLocaleDateString([], { weekday: "long", day: "numeric", month: "long" });
-  // Colour alone carries "goal hit" on screen, so the same thing is said in words.
-  const who = day.bars.map((bar, i) => `${names[i]} ${bar.met ? "hit the goal" : `${Math.round(bar.ratio * 100)}%`}`);
-  return h("div", {
-    class: `day${day.isToday ? " is-today" : ""}`,
-    role: "img",
-    title: when,
-    "aria-label": `${when}: ${who.join(", ")}`,
-  },
-  h("span", { class: "day-num", text: String(date.getDate()) }),
-  h("span", { class: "bars" }, day.bars.map((bar, i) =>
-    h("span", { class: `bar${bar.met ? " is-met" : ""}${i === 0 ? " is-me" : ""}` },
-      h("span", { class: "bar-fill", style: `height: ${Math.round(bar.ratio * 100)}%` })))));
-}
-
-/**
- * @param {{ container: HTMLElement, model: object }} args
- */
-export function renderHistory({ container, model }) {
-  if (!model.ready) {
-    container.replaceChildren(h("p", { class: "hint", text: "Your history shows up here once the log loads." }));
-    return;
+/** "3 days in a row together", or your own streak when you're on your own. Empty when there is none. */
+export function streakText(model) {
+  if (!model.ready) return "";
+  if (model.teamStreak !== null) {
+    return model.teamStreak > 0 ? `Goal hit together ${days(model.teamStreak)} in a row` : "";
   }
-  const tiles = model.people.map((p) => streakTile(p.streak, p.isMe ? "You" : p.name));
-  if (model.teamStreak !== null) tiles.unshift(streakTile(model.teamStreak, "Together", true));
-
-  const weekdayHeads = model.weeks[0].map((day) =>
-    h("span", { class: "weekday", text: keyToDate(day.key).toLocaleDateString([], { weekday: "narrow" }) }));
-
-  const order = model.people.map(displayName);
-  const legend = order.length > 1
-    ? `Each day shows one bar per person: ${order.join(", ")}. A solid bar means the goal was hit.`
-    : "One bar per day. A solid bar means the goal was hit.";
-  const streakNote = model.teamStreak === null
-    ? "Streaks count days in a row."
-    : "Streaks count days in a row; \u201CTogether\u201D needs everyone on the same day.";
-
-  container.replaceChildren(
-    h("p", { class: "tiles-label", text: "Day streaks" }),
-    h("div", { class: "tiles" }, tiles),
-    h("div", { class: "calendar" }, weekdayHeads, model.weeks.flat().map((day) => dayCell(day, order))),
-    h("p", { class: "hint", text: `${legend} ${streakNote}` }));
+  const me = model.people.find((p) => p.isMe);
+  return me && me.streak > 0 ? `Goal hit ${days(me.streak)} in a row` : "";
 }

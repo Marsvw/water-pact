@@ -64,8 +64,10 @@ export function device() {
     fetchImpl,
   });
   const messages = [];
-  const sync = createSync({ api, auth, store, notify: (m) => messages.push(m) });
-  return { api, auth, store, sync, network, messages };
+  // offset: how far this phone's clock has been moved forward, for tests about long waits.
+  const clock = { offset: 0 };
+  const sync = createSync({ api, auth, store, notify: (m) => messages.push(m), now: () => Date.now() + clock.offset });
+  return { api, auth, store, sync, network, messages, clock };
 }
 
 /** Waits until nothing has been on its way to the server for a moment. */
@@ -136,8 +138,9 @@ export const myId = (dev) => dev.store.get().pact.me;
 export const myEntries = (dev) => dev.store.get().pact.entries.filter((e) => e.member_id === myId(dev));
 export const memberNames = (dev) => dev.store.get().pact.members.map((m) => m.name).sort();
 export const requests = (dev, fn) => dev.network.calls.filter((c) => c.fn === fn);
+// Drinks still waiting to be sent stay on the device after logging out, for the same person's next login.
 export const loggedOutState = (dev) => {
-  const { session, pact, outbox, needsProfile } = dev.store.get();
-  return { session, pact, outbox, needsProfile };
+  const { session, pact, needsProfile } = dev.store.get();
+  return { session, pact, needsProfile };
 };
-export const CLEARED = { session: null, pact: null, outbox: [], needsProfile: false };
+export const CLEARED = { session: null, pact: null, needsProfile: false };

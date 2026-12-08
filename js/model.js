@@ -1,12 +1,11 @@
 // Turns the pact data from the server, plus anything still waiting to sync,
 // into exactly what the screens draw. Pure: same input, same output.
 import {
-  HISTORY_DAYS, calendarWeeks, expectedMl, fmtAmount, paceStatus, streak, zonedNow,
+  HISTORY_DAYS, expectedMl, fmtAmount, isGoalMet, paceStatus, streak, zonedNow,
 } from "./logic.js";
 
-const CALENDAR_WEEKS = 4;
 const EMPTY_MODEL = Object.freeze({
-  ready: false, todayKey: null, people: [], teamStreak: null, feed: [], weeks: [], pendingCount: 0,
+  ready: false, todayKey: null, people: [], teamStreak: null, feed: [], pendingCount: 0,
 });
 
 /** Server entries with this device's unsent drinks added and unsent removals taken out. */
@@ -86,7 +85,7 @@ export function buildModel({ pact, outbox, memberId, now, deviceTz }) {
   };
   const metOn = (m, key) => {
     const d = dayOf(m, key);
-    return d.totalMl >= d.goalMl;
+    return isGoalMet(d.totalMl, d.goalMl);
   };
 
   const people = members.map((m) => {
@@ -116,26 +115,18 @@ export function buildModel({ pact, outbox, memberId, now, deviceTz }) {
     .map((e) => ({ id: e.id, memberId: e.member_id, ml: e.ml, at: Date.parse(e.at), pending: Boolean(e.pending) }))
     .sort((a, b) => b.at - a.at);
 
-  const weeks = calendarWeeks(todayKey, CALENDAR_WEEKS).map((week) =>
-    week.map((key) => ({
-      key,
-      isToday: key === todayKey,
-      isFuture: key > todayKey,
-      bars: members.map((m) => {
-        const d = dayOf(m, key);
-        return { memberId: m.id, ratio: Math.min(1, d.totalMl / d.goalMl), met: d.totalMl >= d.goalMl };
-      }),
-    })));
+  // The shared day still open for someone is the earliest "today" in the pact: a friend
+  // in a zone behind can still make a day that has already ended here.
+  const sharedToday = members.reduce((k, m) => (m.todayKey < k ? m.todayKey : k), todayKey);
 
   return {
     ready: true,
     todayKey,
     people,
     teamStreak: members.length >= 2
-      ? streak((key) => members.every((m) => metOn(m, key)), todayKey, HISTORY_DAYS)
+      ? streak((key) => members.every((m) => metOn(m, key)), sharedToday, HISTORY_DAYS)
       : null,
     feed,
-    weeks,
     pendingCount: outbox.length,
   };
 }
@@ -145,28 +136,4 @@ export function statusLabel(status, unit, locale) {
   if (status.kind === "pace") return "On pace";
   if (status.kind === "idle") return "Not started";
   return `Behind ${fmtAmount(status.behindMl, unit, locale)}`;
-}
-
-/** One sentence that says where the pact stands right now. */
-export function summaryText(model, unit, locale) {
-  if (!model.ready) return "Loading today's log…";
-  const amount = (ml) => fmtAmount(ml, unit, locale);
-  const left = (p) => Math.max(0, p.goalMl - p.totalMl);
-  const me = model.people.find((p) => p.isMe);
-  const others = model.people.filter((p) => !p.isMe);
-  if (!me) return "Loading today's log…";
-
-  if (others.length === 0) {
-    const mine = left(me) === 0 ? "You hit your goal today." : `You need ${amount(left(me))} more today.`;
-    return `${mine} Invite your friend to get the pact going.`;
-  }
-  if (others.length === 1) {
-    const friend = others[0];
-    if (left(me) === 0 && left(friend) === 0) return "You both hit your goal today.";
-    if (left(me) === 0) return `You hit your goal. ${friend.name} still needs ${amount(left(friend))}.`;
-    if (left(friend) === 0) return `${friend.name} hit their goal. You need ${amount(left(me))} more.`;
-    return `You need ${amount(left(me))} more. ${friend.name} needs ${amount(left(friend))}.`;
-  }
-  const done = model.people.filter((p) => left(p) === 0).length;
-  return `${done} of ${model.people.length} people have hit their goal today.`;
 }

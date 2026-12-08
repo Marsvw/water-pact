@@ -78,9 +78,31 @@ create table if not exists water_pact.drinks (
 );
 create index if not exists drinks_member_day_idx on water_pact.drinks (member_id, day);
 
+-- Drinks taken back. A copy of one sent late (by a second tab, or a retry) must not bring
+-- it back. Kept until a copy would be refused anyway: its time more than nine days ago.
+create table if not exists water_pact.removed_drinks (
+  member_id uuid not null references water_pact.members (id) on delete cascade,
+  id uuid not null,
+  drink_at timestamptz not null,
+  removed_at timestamptz not null default now(),
+  primary key (member_id, id)
+);
+
+-- Each goal change and the day it counts from. A day is judged against the goal in force on it,
+-- so nothing sent later (a late drink, a phone with an old copy) can change what a day was
+-- measured against. Days from before version 3.1 keep the goal stored with their latest drink.
+create table if not exists water_pact.goal_changes (
+  member_id uuid not null references water_pact.members (id) on delete cascade,
+  from_day date not null,
+  goal_ml integer not null check (goal_ml between 500 and 8000),
+  primary key (member_id, from_day)
+);
+
 alter table water_pact.pacts enable row level security;
 alter table water_pact.members enable row level security;
 alter table water_pact.drinks enable row level security;
+alter table water_pact.removed_drinks enable row level security;
+alter table water_pact.goal_changes enable row level security;
 
 -- ---------------------------------------------------------------- private helpers
 
@@ -112,13 +134,19 @@ as $$
   select upper(regexp_replace(left(coalesce(p_code, ''), 64), '[^A-Za-z0-9]', '', 'g'));
 $$;
 
+-- A zone the database knows, or UTC. Checked against the real list, because a name that
+-- only looks like a zone would make "now() at time zone" fail.
 create or replace function water_pact.clean_tz(p_tz text)
 returns text
 language sql
-immutable
+stable
 set search_path = ''
 as $$
-  select case when length(p_tz) <= 64 and p_tz ~ '^[A-Za-z0-9_+/-]+$' then p_tz else 'UTC' end;
+  select case
+    when length(p_tz) <= 64 and p_tz ~ '^[A-Za-z0-9_+/-]+$'
+     and exists (select 1 from pg_catalog.pg_timezone_names z where z.name = p_tz) then p_tz
+    else 'UTC'
+  end;
 $$;
 
 -- Returns the tidied name, or raises wp_invalid.
@@ -135,8 +163,12 @@ begin
     raise exception 'wp_invalid';
   end if;
   -- Drop control and invisible formatting characters, which could make one name pass for another.
-  v_name := regexp_replace(p_name, '[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u00AD\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]', '', 'g');
-  v_name := btrim(regexp_replace(v_name, '\s+', ' ', 'g'));
+  -- The zero-width joiners (U+200C, U+200D) stay: emoji and some scripts need them.
+  v_name := regexp_replace(p_name, '[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u00AD\u200B\u200E\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]', '', 'g');
+  -- No-break and other wide spaces are spaces too, as they are on the phone.
+  v_name := regexp_replace(v_name, '[\s\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]+', ' ', 'g');
+  -- Joiners only join: at either end they show nothing, so they go there.
+  v_name := regexp_replace(v_name, '^[ \u200C\u200D]+|[ \u200C\u200D]+$', '', 'g');
   if char_length(v_name) < 1 or char_length(v_name) > 24
      or p_goal_ml is null or p_goal_ml < 500 or p_goal_ml > 8000 then
     raise exception 'wp_invalid';
@@ -157,6 +189,19 @@ $$;
 
 -- The caller's own row. Raises wp_auth when nobody is signed in and wp_no_profile
 -- when the account exists but has not picked a name and goal yet.
+-- The goal p_day is judged against: the latest change counting from that day or earlier.
+-- p_stored is the goal stored with the day's drinks, for days from before goal changes were kept.
+create or replace function water_pact.goal_on(p_member uuid, p_day date, p_stored integer)
+returns integer
+language sql
+stable
+set search_path = ''
+as $$
+  select coalesce((select g.goal_ml from water_pact.goal_changes g
+                    where g.member_id = p_member and g.from_day <= p_day
+                    order by g.from_day desc limit 1), p_stored);
+$$;
+
 create or replace function water_pact.me()
 returns water_pact.members
 language plpgsql
@@ -279,6 +324,7 @@ declare
   v_uid uuid := auth.uid();
   v_name text := water_pact.check_profile(p_name, p_goal_ml);
   v_pact_id uuid;
+  v_member_id uuid;
   v_tries integer := 0;
 begin
   if v_uid is null then
@@ -311,7 +357,8 @@ begin
     v_tries := v_tries + 1;
     begin
       insert into water_pact.members (user_id, pact_id, invite_code, name, goal_ml, tz)
-      values (v_uid, v_pact_id, water_pact.random_code(10), v_name, p_goal_ml, water_pact.clean_tz(p_tz));
+      values (v_uid, v_pact_id, water_pact.random_code(10), v_name, p_goal_ml, water_pact.clean_tz(p_tz))
+      returning id into v_member_id;
       exit;
     exception when unique_violation then
       -- An invite code already in use: astronomically rare; draw again.
@@ -320,6 +367,7 @@ begin
       end if;
     end;
   end loop;
+  insert into water_pact.goal_changes (member_id, from_day, goal_ml) values (v_member_id, '-infinity', p_goal_ml);
   return jsonb_build_object('ok', true);
 end;
 $$;
@@ -365,7 +413,7 @@ begin
              order by t.day, t.member_id)
         from (
           select d.member_id, d.day, sum(d.ml)::integer as total_ml,
-                 (array_agg(d.goal_ml order by d.at desc))[1] as goal_ml
+                 water_pact.goal_on(d.member_id, d.day, (array_agg(d.goal_ml order by d.at desc))[1]) as goal_ml
             from water_pact.drinks d
             join water_pact.members m on m.id = d.member_id
            where m.pact_id = v_pact.id and d.day >= v_since and d.day < v_recent
@@ -373,7 +421,8 @@ begin
         ) t), '[]'::jsonb),
     'entries', coalesce((
       select jsonb_agg(jsonb_build_object(
-               'id', d.id, 'member_id', d.member_id, 'ml', d.ml, 'goal_ml', d.goal_ml, 'at', d.at, 'day', d.day)
+               'id', d.id, 'member_id', d.member_id, 'ml', d.ml,
+               'goal_ml', water_pact.goal_on(d.member_id, d.day, d.goal_ml), 'at', d.at, 'day', d.day)
              order by d.at, d.id)
         from water_pact.drinks d
         join water_pact.members m on m.id = d.member_id
@@ -479,6 +528,9 @@ begin
      or not exists (select 1 from water_pact.members where id = p_member and pact_id = v_me.pact_id) then
     raise exception 'wp_invalid';
   end if;
+  -- Every member row first, in a fixed order, then the pact: the order every other change
+  -- uses (a drink being logged locks its member, then the pact), so the two cannot deadlock.
+  perform 1 from water_pact.members where pact_id = v_me.pact_id order by id for update;
   perform water_pact.move_member(p_member, water_pact.new_pact());
   perform water_pact.new_invite_codes(v_me.pact_id);
   perform water_pact.touch(v_me.pact_id);
@@ -495,11 +547,27 @@ set search_path = ''
 as $$
 declare
   v_member water_pact.members := water_pact.me();
+  v_goal integer;
+  v_pact uuid;
 begin
   if p_id is null or p_ml is null or p_ml < 10 or p_ml > 3000
      or p_at is null or p_at < now() - interval '9 days' or p_at > now() + interval '2 days'
      or p_day is null or p_day < current_date - 8 or p_day > current_date + 2 then
     raise exception 'wp_invalid';
+  end if;
+  -- One drink at a time: a copy and its removal arriving together cannot slip past each other.
+  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(p_id::text, 0));
+  -- Taken back already: a late copy changes nothing, and says so, so the phone does not show it.
+  if exists (select 1 from water_pact.removed_drinks where member_id = v_member.id and id = p_id) then
+    return jsonb_build_object('ok', true, 'removed', true);
+  end if;
+  -- The goal and pact as they are now. Locking the row (as strongly as the update below will)
+  -- waits for a goal change or a move being saved at this moment, and makes two drinks sent
+  -- together take turns.
+  select m.goal_ml, m.pact_id into v_goal, v_pact
+    from water_pact.members m where m.id = v_member.id for no key update;
+  if not found then
+    raise exception 'wp_no_profile';  -- the account was deleted meanwhile
   end if;
   -- A drink that is already stored (a retry) does not count against the day's limit.
   if (select count(*) from water_pact.drinks
@@ -512,7 +580,7 @@ begin
   end if;
 
   insert into water_pact.drinks (id, member_id, ml, goal_ml, at, day)
-  values (p_id, v_member.id, p_ml, v_member.goal_ml, p_at, p_day)
+  values (p_id, v_member.id, p_ml, v_goal, p_at, p_day)
   on conflict (id) do nothing;
 
   -- History reaches back 100 days at most, so anything older is dead weight.
@@ -520,7 +588,7 @@ begin
 
   -- Drinking answers a nudge.
   update water_pact.members set nudged_by = null, nudged_at = null where id = v_member.id;
-  perform water_pact.touch(v_member.pact_id);
+  perform water_pact.touch(v_pact);
   return jsonb_build_object('ok', true);
 end;
 $$;
@@ -533,14 +601,31 @@ set search_path = ''
 as $$
 declare
   v_member water_pact.members := water_pact.me();
+  v_pact uuid;
 begin
-  delete from water_pact.drinks where id = p_id and member_id = v_member.id;
-  perform water_pact.touch(v_member.pact_id);
+  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(p_id::text, 0));
+  -- The pact as it is now: waits for a move being saved at this moment.
+  select m.pact_id into v_pact from water_pact.members m where m.id = v_member.id for no key update;
+  if not found then
+    raise exception 'wp_no_profile';
+  end if;
+  -- Only a drink that really was removed is remembered, so this cannot be used to fill the table.
+  with gone as (
+    delete from water_pact.drinks where id = p_id and member_id = v_member.id returning id, at
+  )
+  insert into water_pact.removed_drinks (member_id, id, drink_at)
+  select v_member.id, gone.id, gone.at from gone
+  on conflict do nothing;
+  -- wp_log_drink refuses a time more than nine days ago, so these can no longer come back.
+  delete from water_pact.removed_drinks
+   where member_id = v_member.id and drink_at < now() - interval '10 days';
+  perform water_pact.touch(v_pact);
   return jsonb_build_object('ok', true);
 end;
 $$;
 
-create or replace function public.wp_update_member(p_name text, p_goal_ml integer, p_tz text)
+-- p_day is today's date on the phone. Older versions of the app leave it out.
+create or replace function public.wp_update_member(p_name text, p_goal_ml integer, p_tz text, p_day date default null)
 returns jsonb
 language plpgsql
 security definer
@@ -549,12 +634,59 @@ as $$
 declare
   v_member water_pact.members := water_pact.me();
   v_name text := water_pact.check_profile(p_name, p_goal_ml);
+  v_today date := (now() at time zone water_pact.clean_tz(p_tz))::date;
+  -- Today: the phone's, or the server's if that is earlier. They differ by a day near midnight;
+  -- a phone date further off is a wrong clock and is ignored, so it cannot rewrite past days.
+  v_from date := least(v_today, case when p_day between v_today - 1 and v_today + 1 then p_day else v_today end);
+  v_last date;
+  v_old integer;
+  v_pact uuid;
 begin
+  select m.goal_ml into v_old from water_pact.members m where m.id = v_member.id for no key update;
+  if not found then
+    raise exception 'wp_no_profile';
+  end if;
   update water_pact.members
      set name = v_name, goal_ml = p_goal_ml, tz = water_pact.clean_tz(p_tz)
-   where id = v_member.id;
-  perform water_pact.touch(v_member.pact_id);
+   where id = v_member.id
+  returning pact_id into v_pact;
+  -- The goal as it is now counts from today at the latest, also after a move to a time zone
+  -- where the date is earlier than where it was changed.
+  select max(g.from_day) into v_last from water_pact.goal_changes g where g.member_id = v_member.id;
+  if v_last > v_from then
+    delete from water_pact.goal_changes
+     where member_id = v_member.id and from_day >= v_from and from_day < v_last;
+    update water_pact.goal_changes set from_day = v_from where member_id = v_member.id and from_day = v_last;
+  end if;
+  -- A new goal counts from today, so the person's other phones have today follow it too. It
+  -- replaces any change counting from later. A rename or a move changes no earlier day's goal.
+  if v_old <> p_goal_ml then
+    delete from water_pact.goal_changes
+     where member_id = v_member.id and from_day >= v_from;
+    insert into water_pact.goal_changes (member_id, from_day, goal_ml)
+    values (v_member.id, v_from, p_goal_ml);
+    -- History reaches back 100 days: keep the change in force by then and any after it.
+    delete from water_pact.goal_changes g
+     where g.member_id = v_member.id
+       and g.from_day < (select max(h.from_day) from water_pact.goal_changes h
+                          where h.member_id = v_member.id and h.from_day <= current_date - 120);
+  end if;
+  perform water_pact.touch(v_pact);
   return jsonb_build_object('ok', true);
+end;
+$$;
+
+-- Holds a nudge sender's row as the nudged_by foreign key check would.
+create or replace function water_pact.hold_sender(p_member uuid)
+returns void
+language plpgsql
+set search_path = ''
+as $$
+begin
+  perform 1 from water_pact.members where id = p_member for key share;
+  if not found then
+    raise exception 'wp_no_profile';  -- the account was deleted meanwhile
+  end if;
 end;
 $$;
 
@@ -566,14 +698,29 @@ set search_path = ''
 as $$
 declare
   v_member water_pact.members := water_pact.me();
+  v_pact uuid;
 begin
+  if p_to is null or p_to = v_member.id then
+    raise exception 'wp_invalid';
+  end if;
+  -- Both rows lowest id first, the order removing someone and deleting an account use, so none
+  -- of them can deadlock. The sender's row is held only as the nudged_by check needs it, which
+  -- does not hold up a move or a goal change of theirs.
+  if v_member.id < p_to then
+    perform water_pact.hold_sender(v_member.id);
+    perform 1 from water_pact.members where id = p_to for no key update;
+  else
+    perform 1 from water_pact.members where id = p_to for no key update;
+    perform water_pact.hold_sender(v_member.id);
+  end if;
   update water_pact.members
      set nudged_by = v_member.id, nudged_at = now()
-   where id = p_to and pact_id = v_member.pact_id and id <> v_member.id;
+   where id = p_to and pact_id = (select m.pact_id from water_pact.members m where m.id = v_member.id)
+  returning pact_id into v_pact;
   if not found then
     raise exception 'wp_invalid';
   end if;
-  perform water_pact.touch(v_member.pact_id);
+  perform water_pact.touch(v_pact);
   return jsonb_build_object('ok', true);
 end;
 $$;
@@ -586,9 +733,14 @@ set search_path = ''
 as $$
 declare
   v_member water_pact.members := water_pact.me();
+  v_pact uuid;
 begin
-  update water_pact.members set nudged_by = null, nudged_at = null where id = v_member.id;
-  perform water_pact.touch(v_member.pact_id);
+  update water_pact.members set nudged_by = null, nudged_at = null where id = v_member.id
+  returning pact_id into v_pact;
+  if not found then
+    raise exception 'wp_no_profile';
+  end if;
+  perform water_pact.touch(v_pact);
   return jsonb_build_object('ok', true);
 end;
 $$;
@@ -609,6 +761,10 @@ begin
   end if;
   perform water_pact.lock_membership();
   select pact_id into v_pact_id from water_pact.members where user_id = v_uid;
+  -- Their row and the rows of everyone they nudged, lowest id first, as a nudge takes them.
+  perform 1 from water_pact.members
+   where user_id = v_uid or nudged_by = (select id from water_pact.members where user_id = v_uid)
+   order by id for update;
   -- Nudges this person sent go with them.
   update water_pact.members set nudged_by = null, nudged_at = null
    where nudged_by = (select id from water_pact.members where user_id = v_uid);
@@ -620,6 +776,15 @@ begin
   return jsonb_build_object('ok', true);
 end;
 $$;
+
+-- ---------------------------------------------------------------- upgrade from 3.0
+
+-- Everyone already here: today on follows their goal as it is now; earlier days keep the goal
+-- stored with their drinks. Running this file again adds nothing.
+insert into water_pact.goal_changes (member_id, from_day, goal_ml)
+select m.id, (now() at time zone water_pact.clean_tz(m.tz))::date, m.goal_ml
+  from water_pact.members m
+ where not exists (select 1 from water_pact.goal_changes g where g.member_id = m.id);
 
 -- ---------------------------------------------------------------- permissions
 

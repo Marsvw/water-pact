@@ -1,10 +1,10 @@
 // Settings sheet: your name and goal, units, bottle size, and your account.
-import { LIMITS, cleanName, fmtNumber } from "../logic.js";
+import { LIMITS, cleanName, fmtRange } from "../logic.js";
 import { field, h, readAmount, setAmount, sheet, switchAmountUnit, toast, twoTap } from "./dom.js";
 import { goalHelper } from "./goal-helper.js";
 import { openInstall } from "./install.js";
 
-const APP_VERSION = "3.0.0";
+const APP_VERSION = "3.1.0";
 
 /**
  * @param {{ store: object, sync: object, platform: object, installPrompt: () => any }} ctx
@@ -55,8 +55,8 @@ export function openSettings(ctx) {
       const parsedGoal = readAmount(goal.input, unit, LIMITS.goalMinMl, LIMITS.goalMaxMl);
       const parsedBottle = readAmount(bottle.input, unit, LIMITS.drinkMinMl, LIMITS.drinkMaxMl);
       if (!cleanedName) return fail("Enter your name so your friend knows it's you.");
-      if (!parsedGoal.ok) return fail(`Pick a goal between ${fmtNumber(LIMITS.goalMinMl, unit)} and ${fmtNumber(LIMITS.goalMaxMl, unit)} ${unit}.`);
-      if (!parsedBottle.ok) return fail(`Pick a bottle size between ${fmtNumber(LIMITS.drinkMinMl, unit)} and ${fmtNumber(LIMITS.drinkMaxMl, unit)} ${unit}.`);
+      if (!parsedGoal.ok) return fail(`Pick a goal between ${fmtRange(LIMITS.goalMinMl, LIMITS.goalMaxMl, unit)}.`);
+      if (!parsedBottle.ok) return fail(`Pick a bottle size between ${fmtRange(LIMITS.drinkMinMl, LIMITS.drinkMaxMl, unit)}.`);
       error.hidden = true;
       store.set({ bottleMl: parsedBottle.ml });
 

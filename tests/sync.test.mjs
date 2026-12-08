@@ -2,7 +2,7 @@
 // running in a page. Accounts and logins are in sync-account.test.mjs.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { deviceTimeZone, newId } from "../js/logic.js";
+import { deviceTimeZone, newId, zonedNow } from "../js/logic.js";
 import { refusalText } from "../js/sync.js";
 import { asOwner, rpc } from "../dev/pg.mjs";
 import {
@@ -16,20 +16,21 @@ const ON_YOUR_OWN = "You're on your own now. Your log came with you.";
 
 test("nothing is logged before the pact has loaded, or while logged out", async () => {
   const loggedOut = device();
-  assert.equal(loggedOut.sync.logDrink(250), false);
+  assert.equal(loggedOut.sync.logDrink(250), null);
   loggedOut.sync.removeDrink(newId());
   assert.deepEqual(loggedOut.store.get().outbox, []);
 
   const loading = await signedUpDevice();
-  assert.equal(loading.sync.logDrink(250), false);
+  assert.equal(loading.sync.logDrink(250), null);
   assert.deepEqual(loading.store.get().outbox, []);
   assert.deepEqual([loggedOut.network.calls.length, requests(loading, "wp_log_drink").length], [0, 0]);
 });
 
 test("a drink is queued, sent, and then part of the pact", async () => {
   const dev = await joinedDevice();
-  assert.equal(dev.sync.logDrink(249.6), true);
+  const id = dev.sync.logDrink(249.6);
   assert.equal(dev.store.get().outbox.length, 1, "queued at once so the screen can show it");
+  assert.equal(id, dev.store.get().outbox[0].id, "the new drink's id comes back, so it can be undone");
   await settle(dev);
   assert.deepEqual(dev.store.get().outbox, []);
   assert.deepEqual(myEntries(dev).map((e) => [e.ml, e.goal_ml, e.day]), [[250, 2000, today()]]);
@@ -82,7 +83,7 @@ test("the daily cap is enforced before queueing", async () => {
   // "Today" as the app sees it, in this device's time zone; UTC's date differs around midnight.
   const entries = Array.from({ length: 60 }, (_, i) => ({ id: `e${i}`, member_id: myId(dev), ml: 10, goal_ml: 2000, at: new Date().toISOString(), day: today() }));
   dev.store.set({ pact: { ...dev.store.get().pact, entries } });
-  assert.equal(dev.sync.logDrink(250), false);
+  assert.equal(dev.sync.logDrink(250), null);
   assert.deepEqual(dev.store.get().outbox, []);
   assert.deepEqual(dev.messages, [refusalText("wp_limit")]);
 });
@@ -94,7 +95,7 @@ test("a drink the server has no room for, though this device thought it had, is 
     `insert into water_pact.drinks (id, member_id, ml, goal_ml, at, day)
      select gen_random_uuid(), $1, 10, 2000, now(), $2::date from generate_series(1, 60)`,
     [myId(dev), today()]);
-  assert.equal(dev.sync.logDrink(250), true);
+  assert.ok(dev.sync.logDrink(250));
   await settle(dev);
   assert.deepEqual(dev.store.get().outbox, []);
   assert.deepEqual(dev.messages, [refusalText("wp_limit")]);
@@ -120,17 +121,32 @@ test("a busy server keeps the change queued and is not reported as offline", asy
   assert.deepEqual(myEntries(dev).map((e) => e.ml), [250]);
 });
 
-test("a change the server can never take stops blocking the queue after repeated tries", async () => {
+test("a server outage, however many tries it lasts, never throws a drink away", async () => {
+  const dev = await joinedDevice();
+  dev.network.busy.add("wp_log_drink");
+  dev.sync.logDrink(250);
+  for (let i = 0; i < 20; i++) await dev.sync.flush();
+  assert.equal(dev.store.get().outbox.length, 1);
+  assert.deepEqual(dev.messages, []);
+
+  dev.network.busy.clear();
+  await dev.sync.flush();
+  assert.deepEqual(myEntries(dev).map((e) => e.ml), [250]);
+});
+
+test("a change the server has refused as busy for over a day stops blocking the queue", async () => {
   const dev = await joinedDevice();
   dev.network.busy.add("wp_remove_drink");
   dev.sync.removeDrink(newId());
   dev.sync.logDrink(500);
-  for (let i = 0; i < 10; i++) await dev.sync.flush();
+  await dev.sync.flush();
+  assert.equal(dev.store.get().outbox.length, 2, "still waiting after the first busy answer");
+  dev.clock.offset = 25 * 3600 * 1000;
+  await dev.sync.flush();
   assert.deepEqual(dev.store.get().outbox, []);
   assert.deepEqual(myEntries(dev).map((e) => e.ml), [500], "the drink queued behind it went through");
   assert.equal(dev.messages.length, 1);
 });
-
 test("an older answer still in flight cannot undo a drink that was just saved", async () => {
   const dev = await joinedDevice();
   const release = holdAnswers(dev, "wp_get_pact");
@@ -243,7 +259,7 @@ test("a phone that changed time zone tells the pact, once", async () => {
   await until(() => dev.store.get().pact.members[0].tz === deviceTimeZone(), "the new time zone to arrive");
   await dev.sync.refresh({ force: true });
   await settle(dev);
-  assert.deepEqual(requests(dev, "wp_update_member").map((c) => c.body), [{ p_name: "Mars", p_goal_ml: 2000, p_tz: deviceTimeZone() }]);
+  assert.deepEqual(requests(dev, "wp_update_member").map((c) => c.body), [{ p_name: "Mars", p_goal_ml: 2000, p_tz: deviceTimeZone(), p_day: zonedNow(new Date(), deviceTimeZone()).key }]);
 });
 
 test("a time zone update the server will not take is not tried over and over", async () => {

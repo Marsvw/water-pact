@@ -1,9 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  ML_PER_OZ, LIMITS, toUnit, fromUnit, fmtNumber, fmtAmount, fmtInput, parseAmount, cleanName,
-  LINK_CODE_LENGTH, normalizeCode, formatCode, parseJoinHash, zonedNow, shiftKey, keyToDate, calendarWeeks,
-  paceFraction, expectedMl, paceStatus, streak, newId,
+  ML_PER_OZ, LIMITS, toUnit, fromUnit, fmtNumber, fmtAmount, fmtInput, fmtRange, parseAmount, cleanName,
+  LINK_CODE_LENGTH, normalizeCode, formatCode, parseJoinHash, zonedNow, shiftKey, keyToDate,
+  paceFraction, expectedMl, paceStatus, streak, newId, isGoalMet,
 } from "../js/logic.js";
 
 test("unit conversion round-trips", () => {
@@ -97,14 +97,6 @@ test("date keys shift across month and year ends", () => {
   assert.equal(keyToDate("2026-11-11").getDate(), 11);
 });
 
-test("calendar weeks run Monday to Sunday and end with the current week", () => {
-  const weeks = calendarWeeks("2026-11-11", 4); // a Wednesday
-  assert.equal(weeks.length, 4);
-  assert.deepEqual(weeks[3], ["2026-11-09", "2026-11-10", "2026-11-11", "2026-11-12", "2026-11-13", "2026-11-14", "2026-11-15"]);
-  assert.equal(weeks[0][0], "2026-10-19");
-  assert.deepEqual(calendarWeeks("2026-11-15", 1)[0][6], "2026-11-15", "Sunday closes its own week");
-});
-
 test("pace runs from 8am to 10pm", () => {
   assert.equal(paceFraction(6), 0);
   assert.equal(paceFraction(8), 0);
@@ -136,4 +128,44 @@ test("new ids are unique uuids", () => {
   const a = newId(), b = newId();
   assert.match(a, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   assert.notEqual(a, b);
+});
+
+test("names keep the joiners that emoji and some scripts need", () => {
+  assert.equal(cleanName("Sam \u{1F469}‍\u{1F4BB}"), "Sam \u{1F469}‍\u{1F4BB}");
+  assert.equal(cleanName("مهر‌ناز"), "مهر‌ناز");
+  assert.equal(cleanName("Ma​rs‎‏"), "Mars", "zero-width spaces and direction marks still go");
+  assert.equal(cleanName("\u200DSam\u200C "), "Sam", "but not at either end, where they show nothing");
+  assert.equal(cleanName("\u200D \u200C"), "", "a name of only joiners is empty");
+});
+
+test("a goal counts as hit when rounding leaves it a few ml short", () => {
+  // 64 oz is 1893 ml, while two 32 oz bottles are stored as 946 ml each.
+  assert.equal(isGoalMet(1892, 1893), true);
+  assert.equal(isGoalMet(1880, 1893), false);
+  assert.deepEqual(paceStatus(1892, 1893, 23), { kind: "done", behindMl: 0 });
+});
+
+test("a range shown in an error only names amounts that would be accepted", () => {
+  assert.equal(fmtRange(LIMITS.drinkMinMl, LIMITS.drinkMaxMl, "ml"), "10 and 3000 ml", "no thousands separator, which would be read as a decimal point");
+  assert.equal(fmtRange(LIMITS.goalMinMl, LIMITS.goalMaxMl, "ml", "de-DE"), "500 and 8000 ml");
+  assert.equal(parseAmount("8000", "ml", LIMITS.goalMinMl, LIMITS.goalMaxMl).ok, true);
+  assert.equal(fmtRange(LIMITS.drinkMinMl, LIMITS.drinkMaxMl, "oz"), "0.4 and 101 oz");
+  assert.equal(fmtRange(LIMITS.goalMinMl, LIMITS.goalMaxMl, "oz"), "17 and 270 oz");
+  for (const [min, max] of [[LIMITS.drinkMinMl, LIMITS.drinkMaxMl], [LIMITS.goalMinMl, LIMITS.goalMaxMl]]) {
+    const [lo, hi] = fmtRange(min, max, "oz").replace(" oz", "").split(" and ");
+    assert.equal(parseAmount(lo, "oz", min, max).ok, true, `${lo} oz is accepted`);
+    assert.equal(parseAmount(hi.replace(/[^0-9.]/g, ""), "oz", min, max).ok, true, `${hi} oz is accepted`);
+  }
+});
+
+test("a long name is cut between characters, never through an emoji", () => {
+  const name = `${"x".repeat(23)}\u{1F4A7}`;
+  assert.equal(cleanName(name), name, "24 characters, the last an emoji, fits");
+  assert.equal(cleanName(`${"x".repeat(24)}\u{1F4A7}`), "x".repeat(24));
+  assert.equal(cleanName(`${"x".repeat(23)}\u{1F4A7}\u{1F4A7}`), name);
+});
+
+test("no-break and other wide spaces count as spaces in a name", () => {
+  assert.equal(cleanName("\u00A0Sam\u202F\u00A0Lee\u2007"), "Sam Lee");
+  assert.equal(cleanName("\u00A0\u1680"), "");
 });

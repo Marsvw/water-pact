@@ -1,5 +1,6 @@
 // Accounts: signing up, logging in and staying logged in, through Supabase Auth's
 // REST API. Four requests, so no library is needed.
+import { readJson } from "./http.js";
 
 /**
  * @typedef {{ userId: string, email: string, accessToken: string, refreshToken: string, expiresAt: number }} Session
@@ -62,9 +63,11 @@ function toSession(body, now) {
   const ok = isObject(body) && isText(body.access_token) && isText(body.refresh_token)
     && isObject(body.user) && isText(body.user.id);
   if (!ok) return null;
-  const expiresAt = Number.isFinite(body.expires_at)
-    ? body.expires_at * 1000
-    : now() + (Number.isFinite(body.expires_in) ? body.expires_in : 3600) * 1000;
+  // Counted on this device's clock, which is the one it is checked against later: a phone
+  // set an hour fast would otherwise see every new login as already run out.
+  const expiresAt = Number.isFinite(body.expires_in) ? now() + body.expires_in * 1000
+    : Number.isFinite(body.expires_at) ? body.expires_at * 1000
+      : now() + 3600 * 1000;
   return {
     userId: body.user.id,
     email: isText(body.user.email) ? body.user.email : "",
@@ -84,26 +87,20 @@ export function createAuth({ url, key, fetchImpl, timeoutMs = DEFAULT_TIMEOUT_MS
   async function post(path, payload, bearer = key) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
-    let res;
     try {
-      res = await doFetch(base + path, {
+      const res = await doFetch(base + path, {
         method: "POST",
         headers: { apikey: key, Authorization: `Bearer ${bearer}`, "Content-Type": "application/json" },
         body: JSON.stringify(payload),
         signal: controller.signal,
       });
+      // The time limit covers reading the answer too.
+      return { ok: res.ok, status: res.status, body: await readJson(res, controller.signal) };
     } catch {
       throw new AuthError("network");
     } finally {
       clearTimeout(timer);
     }
-    let body = null;
-    try {
-      body = await res.json();
-    } catch {
-      body = null;
-    }
-    return { ok: res.ok, status: res.status, body };
   }
 
   async function sessionFrom(path, payload) {
@@ -112,6 +109,9 @@ export function createAuth({ url, key, fetchImpl, timeoutMs = DEFAULT_TIMEOUT_MS
     const session = toSession(res.body, now);
     if (session) return session;
     // Signing up answers without a session when the project wants the address confirmed first.
+    // For an address that already has an account, that answer is a stand-in with no identities.
+    const user = isObject(res.body) && isObject(res.body.user) ? res.body.user : res.body;
+    if (isObject(user) && Array.isArray(user.identities) && user.identities.length === 0) throw new AuthError("email_taken");
     if (isObject(res.body) && (isText(res.body.id) || isObject(res.body.user))) throw new AuthError("confirm_email");
     throw new AuthError("server");
   }
