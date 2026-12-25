@@ -3,8 +3,8 @@
 // Database calls are never cached.
 //
 // Releasing a new version: change VERSION. Phones notice this file changed, download
-// the whole new set, and switch to it in one step the next time the app opens.
-const VERSION = "3.2.0";
+// the whole new set, and switch to it in one step (js/updates.js reloads an open app).
+const VERSION = "3.2.1";
 const SHELL_CACHE = `water-pact-shell-${VERSION}`;
 const FONT_CACHE = "water-pact-fonts-2";
 const SHELL = [
@@ -22,6 +22,7 @@ const SHELL = [
   "js/model.js",
   "js/store.js",
   "js/sync.js",
+  "js/updates.js",
   "js/ui/account.js",
   "js/ui/dom.js",
   "js/ui/goal-helper.js",

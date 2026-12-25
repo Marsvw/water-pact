@@ -9,6 +9,7 @@ import { createAccount } from "./ui/account.js";
 import { detectPlatform, h, toast } from "./ui/dom.js";
 import { createHome } from "./ui/home.js";
 import { brandMark } from "./ui/install.js";
+import { isMidTask, keepUpToDate } from "./updates.js";
 
 const root = document.getElementById("app");
 const platform = detectPlatform();
@@ -27,8 +28,9 @@ function registerServiceWorker() {
   const local = ["localhost", "127.0.0.1"].includes(location.hostname);
   // Local development skips the offline cache unless asked for with ?sw.
   if (local && !new URLSearchParams(location.search).has("sw")) return;
-  navigator.serviceWorker.register("sw.js").catch(() => {
-    // Offline support is a bonus; the app works without it.
+  keepUpToDate({
+    workers: navigator.serviceWorker, page: document,
+    reload: () => location.reload(), isBusy: () => isMidTask(document),
   });
 }
 

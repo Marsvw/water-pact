@@ -51,7 +51,8 @@ Two things to check once:
 
 Change `VERSION` at the top of `sw.js` (and `APP_VERSION` in
 `js/ui/settings.js` and the version in `package.json`, to match). Phones then download the whole new version and switch to
-it in one step the next time the app opens. Without that change, installed
+it in one step: when the app is opened or returned to, and not while someone is typing,
+has a sheet open or can still press Undo (`js/updates.js`). Without that change, installed
 phones keep running the files they already have.
 
 ## Develop
