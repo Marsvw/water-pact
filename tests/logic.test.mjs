@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  ML_PER_OZ, LIMITS, toUnit, fromUnit, fmtNumber, fmtAmount, fmtInput, fmtRange, parseAmount, cleanName,
+  ML_PER_OZ, LIMITS, toUnit, fromUnit, fmtNumber, fmtAmount, fmtTotal, fmtInput, fmtRange, parseAmount, cleanName,
   LINK_CODE_LENGTH, normalizeCode, formatCode, parseJoinHash, zonedNow, shiftKey, keyToDate,
   paceFraction, expectedMl, paceStatus, streak, newId, isGoalMet,
 } from "../js/logic.js";
@@ -18,6 +18,9 @@ test("amounts are formatted for reading", () => {
   assert.equal(fmtAmount(1250, "ml", "en-US"), "1,250 ml");
   assert.equal(fmtAmount(64 * ML_PER_OZ, "oz", "en-US"), "64 oz");
   assert.equal(fmtAmount(5.5 * ML_PER_OZ, "oz", "en-US"), "5.5 oz");
+  assert.equal(fmtTotal(24480, "ml", "en-US"), "24.5 L");
+  assert.equal(fmtTotal(0, "ml", "en-US"), "0 L");
+  assert.equal(fmtTotal(640 * ML_PER_OZ, "oz", "en-US"), "640 oz");
 });
 
 test("input values use plain digits whatever the locale", () => {

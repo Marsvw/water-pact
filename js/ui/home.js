@@ -1,12 +1,13 @@
-// The main screen: everyone's glass, adding water, and today's log.
+// The main screen: everyone's glass, adding water, today's log and the last few days.
 // Nothing above the add buttons changes height while the screen is open, so a tap
 // never lands on a button that moved under the finger.
-import { LIMITS, ML_PER_OZ, deviceTimeZone, fmtAmount, fmtNumber, fmtRange, parseAmount } from "../logic.js";
+import { LIMITS, ML_PER_OZ, deviceTimeZone, fmtAmount, fmtNumber, fmtRange, fmtTotal, parseAmount } from "../logic.js";
 import { buildModel, statusLabel } from "../model.js";
 import { avatar, buzz, clearToast, closeSheets, countTo, field, fmtTime, h, svg, toast } from "./dom.js";
 import { renderFeed, streakText } from "./history.js";
 import { openInstall } from "./install.js";
 import { openPact, promptInvite, shareInvite } from "./pact.js";
+import { HOME_DAYS, openPastDays, pastChart, readHistory } from "./past-days.js";
 import { openSettings } from "./settings.js";
 import { createVessel } from "./vessel.js";
 
@@ -80,6 +81,7 @@ export function createHome(root, ctx) {
   let settleTimer = 0;
   let presetKey = "";
   let feedKey = "";
+  let pastKey = "";
   let promptedFor = null;       // the invite already asked about this session
   let queued = false;
   let destroyed = false;
@@ -133,6 +135,13 @@ export function createHome(root, ctx) {
   const feedList = h("ol", { class: "feed" });
   const feedEmpty = h("p", { class: "empty", text: "Nothing logged yet today." });
   const streakLine = h("p", { class: "streak-line" });
+  const pastSum = h("p", { class: "past-line" });
+  const pastWrap = h("div");
+  const pastBlock = h("section", { class: "block", "aria-labelledby": "past-home-title", hidden: true },
+    h("h2", { id: "past-home-title", text: `Last ${HOME_DAYS} days` }),
+    h("div", { class: "past-card" }, pastSum, pastWrap,
+      h("p", { class: "hint", text: "Faded bars are days that ended below the goal." }),
+      h("button", { type: "button", class: "ghost-btn is-small", text: "See past days", onClick: () => openPastDays(ctx) })));
   const installLink = h("button", { type: "button", class: "text-btn", text: "Install the app", hidden: true, onClick: () => openInstall(ctx) });
 
   const addSection = h("section", { class: "add", "aria-label": "Add water" }, presets, customForm);
@@ -148,6 +157,7 @@ export function createHome(root, ctx) {
     nudgeBanner,
     h("section", { class: "block", "aria-labelledby": "feed-title" },
       h("h2", { id: "feed-title", text: "Today" }), feedList, feedEmpty, streakLine),
+    pastBlock,
     installLink));
 
   // ----- actions -----
@@ -354,6 +364,16 @@ export function createHome(root, ctx) {
     streakLine.textContent = streakText(model);
   }
 
+  function renderPast(state) {
+    const history = readHistory(state, HOME_DAYS);
+    pastBlock.hidden = !history.ready;
+    const nextPastKey = JSON.stringify([state.unit, history]);
+    if (!history.ready || nextPastKey === pastKey) return;
+    pastKey = nextPastKey;
+    pastSum.replaceChildren(h("strong", { text: fmtTotal(history.togetherMl, state.unit) }), history.people.length > 1 ? " together" : " in total");
+    pastWrap.replaceChildren(pastChart(history, state.unit));
+  }
+
   function draw() {
     const state = store.get();
     if (destroyed || !state.session) return;
@@ -363,6 +383,7 @@ export function createHome(root, ctx) {
     renderPresets(model, state);
     renderNotes(model, state);
     renderLog(model, state);
+    renderPast(state);
     celebrate(model);
     askAboutInvite(model, state);
     installLink.hidden = !(platform.isMobile && !platform.isStandalone);

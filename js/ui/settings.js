@@ -4,7 +4,7 @@ import { field, h, readAmount, setAmount, sheet, switchAmountUnit, toast, twoTap
 import { goalHelper } from "./goal-helper.js";
 import { openInstall } from "./install.js";
 
-const APP_VERSION = "3.1.0";
+const APP_VERSION = "3.2.0";
 
 /**
  * @param {{ store: object, sync: object, platform: object, installPrompt: () => any }} ctx

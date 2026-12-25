@@ -45,6 +45,12 @@ export function fmtNumber(ml, unit, locale) {
 
 export const fmtAmount = (ml, unit, locale) => `${fmtNumber(ml, unit, locale)} ${unit}`;
 
+/** Bigger sums, over days: litres for people who measure in ml, ounces for the rest. */
+export function fmtTotal(ml, unit, locale) {
+  if (unit === "oz") return fmtAmount(ml, unit, locale);
+  return `${(Math.round(ml / 100) / 10).toLocaleString(locale)} L`;
+}
+
 /** Plain digits for <input type="number">, which rejects locale separators. */
 export function fmtInput(ml, unit) {
   const v = toUnit(ml, unit);

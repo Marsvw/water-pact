@@ -4,7 +4,7 @@
 //
 // Releasing a new version: change VERSION. Phones notice this file changed, download
 // the whole new set, and switch to it in one step the next time the app opens.
-const VERSION = "3.1.0";
+const VERSION = "3.2.0";
 const SHELL_CACHE = `water-pact-shell-${VERSION}`;
 const FONT_CACHE = "water-pact-fonts-2";
 const SHELL = [
@@ -29,6 +29,7 @@ const SHELL = [
   "js/ui/home.js",
   "js/ui/install.js",
   "js/ui/pact.js",
+  "js/ui/past-days.js",
   "js/ui/settings.js",
   "js/ui/vessel.js",
   "icons/favicon.svg",

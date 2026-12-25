@@ -87,6 +87,9 @@ npm run icons   # regenerate the icon PNGs
   sent, so neither loses nor repeats the other's drinks.
 - Every drink added shows "Added 250 ml" with an Undo button, and each of your
   own drinks in today's list has a × to remove it.
+- The main screen charts the last 7 days, and "See past days" opens 7 days, 30 days
+  or 10 weeks: totals together and per person, daily averages, how often each goal
+  was hit, and every day in a list. Ten weeks is as far back as phones are sent.
 - A changed goal counts from today on. Earlier days stay judged against the goal
   they had, so a drink that syncs late never changes how an earlier day went.
 - `sw.js` caches the app's own files so it opens without a connection.

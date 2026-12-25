@@ -1,7 +1,7 @@
 // Turns the pact data from the server, plus anything still waiting to sync,
 // into exactly what the screens draw. Pure: same input, same output.
 import {
-  HISTORY_DAYS, expectedMl, fmtAmount, isGoalMet, paceStatus, streak, zonedNow,
+  HISTORY_DAYS, expectedMl, fmtAmount, isGoalMet, paceStatus, shiftKey, streak, zonedNow,
 } from "./logic.js";
 
 const EMPTY_MODEL = Object.freeze({
@@ -58,9 +58,8 @@ function orderMembers(members, memberId) {
   });
 }
 
-export function buildModel({ pact, outbox, memberId, now, deviceTz }) {
-  if (!pact) return EMPTY_MODEL;
-
+/** The pact's people in order, each on their own clock, and ways to look up any of their days. */
+function readPact({ pact, outbox, memberId, now, deviceTz }) {
   const entries = applyOutbox(pact.entries, outbox, memberId);
   const dayIndex = indexDays(pact.days);
   const entriesOn = (id, key) => entries.filter((e) => e.member_id === id && e.day === key);
@@ -87,6 +86,67 @@ export function buildModel({ pact, outbox, memberId, now, deviceTz }) {
     const d = dayOf(m, key);
     return isGoalMet(d.totalMl, d.goalMl);
   };
+  return { members, entriesOn, dayOf, metOn };
+}
+
+const EMPTY_HISTORY = Object.freeze({
+  ready: false, firstKey: null, people: [], days: [], togetherMl: 0,
+});
+
+/**
+ * The last `days` days up to and including today, oldest first, with each person's sums.
+ * Averages and goal counts start at a person's first known drink, so the days before they
+ * joined do not count against them. Today is left out of the average until it is over, and
+ * out of the goal count until the goal is reached.
+ *
+ * Friends in different time zones can be on different dates. The list ends at the latest
+ * one, so every drink on a glass is also in here, and each person's day says where it
+ * stands for them: "over", "open" (their today) or "ahead" (not begun there yet).
+ */
+export function buildHistory({ days, ...source }) {
+  if (!source.pact) return EMPTY_HISTORY;
+  const { members, dayOf, metOn } = readPact(source);
+  const me = members.find((m) => m.id === source.memberId);
+  const todayKey = me ? me.todayKey : zonedNow(source.now, source.deviceTz).key;
+  const lastKey = members.reduce((k, m) => (m.todayKey > k ? m.todayKey : k), todayKey);
+  const phase = (m, key) => (key < m.todayKey ? "over" : key === m.todayKey ? "open" : "ahead");
+
+  const known = Array.from({ length: HISTORY_DAYS }, (_, i) => shiftKey(lastKey, i + 1 - HISTORY_DAYS));
+  const keys = known.slice(-days);
+  const firstOf = new Map(members.map((m) => [m.id, known.find((key) => dayOf(m, key).totalMl > 0) ?? null]));
+
+  const people = members.map((m) => {
+    const first = firstOf.get(m.id);
+    const own = first === null ? [] : keys.filter((key) => key >= first);
+    const finished = own.filter((key) => phase(m, key) === "over");
+    const sum = (list) => list.reduce((t, key) => t + dayOf(m, key).totalMl, 0);
+    const counted = own.filter((key) => phase(m, key) === "over" || (phase(m, key) === "open" && metOn(m, key)));
+    return {
+      id: m.id,
+      name: m.name,
+      isMe: m.id === source.memberId,
+      totalMl: sum(keys),
+      averageMl: finished.length ? sum(finished) / finished.length : null,
+      metDays: counted.filter((key) => metOn(m, key)).length,
+      countedDays: counted.length,
+    };
+  });
+
+  return {
+    ready: true,
+    firstKey: [...firstOf.values()].filter(Boolean).sort()[0] ?? null,
+    people,
+    days: keys.map((key) => {
+      const each = members.map((m) => ({ id: m.id, totalMl: dayOf(m, key).totalMl, met: metOn(m, key), phase: phase(m, key) }));
+      return { key, isToday: key === todayKey, totalMl: each.reduce((t, p) => t + p.totalMl, 0), people: each };
+    }),
+    togetherMl: people.reduce((t, p) => t + p.totalMl, 0),
+  };
+}
+
+export function buildModel({ pact, outbox, memberId, now, deviceTz }) {
+  if (!pact) return EMPTY_MODEL;
+  const { members, entriesOn, dayOf, metOn } = readPact({ pact, outbox, memberId, now, deviceTz });
 
   const people = members.map((m) => {
     const today = dayOf(m, m.todayKey);

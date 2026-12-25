@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  applyOutbox, buildModel, listNames, pactChangeNotice, statusLabel,
+  applyOutbox, buildHistory, buildModel, listNames, pactChangeNotice, statusLabel,
 } from "../js/model.js";
 
 const ME = "me-id";
@@ -239,4 +239,93 @@ test("the shared streak waits for a friend whose day is still open in another ti
     outbox: [], memberId: ME, now: new Date("2026-12-08T21:00:00Z"), deviceTz: "Australia/Sydney",
   });
   assert.equal(model.teamStreak, 7);
+});
+
+// ---------- past days ----------
+
+const past = (extra = {}) => buildHistory({ pact: pactFixture(), outbox: [], memberId: ME, now: NOW, deviceTz: TZ, days: 7, ...extra });
+
+test("without data there is no history", () => {
+  const history = past({ pact: null });
+  assert.equal(history.ready, false);
+  assert.deepEqual(history.days, []);
+});
+
+test("history lists each day, oldest first, ending today", () => {
+  const { days } = past();
+  assert.deepEqual(days.map((d) => d.key), [
+    "2026-11-05", "2026-11-06", "2026-11-07", "2026-11-08", "2026-11-09", "2026-11-10", "2026-11-11",
+  ]);
+  assert.deepEqual(days.map((d) => d.isToday), [false, false, false, false, false, false, true]);
+  assert.deepEqual(days.map((d) => d.people[0].totalMl), [0, 2000, 0, 1800, 2000, 2100, 750]);
+  assert.deepEqual(days.map((d) => d.people[1].totalMl), [0, 0, 0, 2500, 2500, 1000, 750]);
+  assert.equal(days[3].totalMl, 4300);
+});
+
+test("a past day is judged against the goal it had", () => {
+  assert.equal(past().days[3].people[0].met, true, "1800 against the 1500 goal in force then, though it is 2000 now");
+});
+
+test("history sums each person and the pact together", () => {
+  const { people, togetherMl } = past();
+  assert.deepEqual(people.map((p) => [p.name, p.isMe, p.totalMl]), [["Mars", true, 8650], ["Sam", false, 6750]]);
+  assert.equal(togetherMl, 15400);
+});
+
+test("averages and goal counts start at the first drink and leave an unfinished today out", () => {
+  const { people: [me, sam], firstKey } = past();
+  assert.equal(firstKey, "2026-11-06");
+  assert.equal(me.averageMl, 7900 / 5, "the 6th to the 10th, with the empty 7th counted");
+  assert.deepEqual([me.metDays, me.countedDays], [4, 5]);
+  assert.equal(sam.averageMl, 6000 / 3);
+  assert.deepEqual([sam.metDays, sam.countedDays], [2, 3]);
+});
+
+test("today counts towards the goal once it is reached, with unsent drinks included", () => {
+  const outbox = [{ opId: "o", type: "log", id: "n", ml: 1250, at: "2026-11-11T13:55:00Z", day: "2026-11-11", goalMl: 2000 }];
+  const [me] = past({ outbox }).people;
+  assert.equal(me.totalMl, 9900);
+  assert.equal(me.averageMl, 7900 / 5, "still not part of the average");
+  assert.deepEqual([me.metDays, me.countedDays], [5, 6]);
+});
+
+test("a shorter range still knows about the first drink before it", () => {
+  const history = past({ days: 2 });
+  assert.equal(history.days.length, 2);
+  assert.equal(history.firstKey, "2026-11-06");
+  assert.equal(history.people[0].averageMl, 2100);
+});
+
+test("ten weeks fit in what the phone is sent, and no more is shown", () => {
+  assert.equal(past({ days: 70 }).days[0].key, "2026-09-03");
+  assert.equal(past({ days: 500 }).days.length, 70);
+});
+
+test("someone who has not logged anything has no average", () => {
+  const history = past({ pact: pactFixture({ days: [], entries: [] }) });
+  assert.equal(history.firstKey, null);
+  assert.equal(history.togetherMl, 0);
+  assert.deepEqual(history.people.map((p) => [p.averageMl, p.countedDays]), [[null, 0], [null, 0]]);
+});
+
+test("a day that is not over yet for a friend in a zone behind is left out of their average", () => {
+  // Already the 12th in Amsterdam, still the 11th in New York.
+  const sam = past({ now: new Date("2026-11-12T03:00:00Z") }).people[1];
+  assert.equal(sam.averageMl, 6000 / 3);
+  assert.deepEqual([sam.metDays, sam.countedDays], [2, 3]);
+});
+
+test("friends on different dates: every drink is listed, and nobody's running day counts as missed", () => {
+  // Already the 12th in Amsterdam, still the 11th in New York.
+  const now = new Date("2026-11-12T03:00:00Z");
+  const phases = (day) => day.people.map((p) => [p.id, p.phase]);
+  const mine = past({ now });
+  assert.deepEqual(phases(mine.days.at(-1)), [[ME, "open"], [SAM, "ahead"]]);
+  assert.deepEqual(phases(mine.days.at(-2)), [[ME, "over"], [SAM, "open"]]);
+
+  // Sam's phone sees the 12th too, though it is not the 12th there yet.
+  const sams = past({ now, memberId: SAM, deviceTz: "America/New_York" });
+  assert.equal(sams.days.at(-1).key, "2026-11-12");
+  assert.deepEqual(sams.days.map((d) => d.isToday).slice(-2), [true, false]);
+  assert.deepEqual(phases(sams.days.at(-1)), [[SAM, "ahead"], [ME, "open"]]);
 });

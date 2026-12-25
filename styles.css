@@ -276,6 +276,36 @@ button:disabled { opacity: .45; cursor: default; }
 .streak-line { color: var(--ink-2); font-size: 14px; }
 .streak-line:empty { display: none; }
 
+/* past days */
+.past-card { display: flex; flex-direction: column; gap: 12px; padding: 16px; background: var(--surface); border: 1px solid var(--line); border-radius: 16px; }
+.past-card .ghost-btn { align-self: flex-start; }
+.past-line { color: var(--ink-2); }
+.past-line strong { color: var(--ink); font-size: 22px; font-weight: 600; letter-spacing: -.02em; }
+.past-chart { display: flex; flex-direction: column; gap: 4px; }
+.past-max { min-height: 17px; color: var(--ink-2); font-size: 12px; line-height: 1.4; }
+.past-bars { display: flex; border-top: 1px dashed var(--line-strong); }
+.past-col { flex: 1 1 0; min-width: 0; }
+.past-pair { display: flex; align-items: flex-end; justify-content: center; gap: 1px; height: 120px; padding: 0 12%; border-bottom: 1px solid var(--line-strong); }
+.past-bar { flex: 1 1 0; min-width: 0; max-width: 16px; border-radius: 3px 3px 0 0; background: var(--friend); }
+.past-bar.is-me { background: var(--me); }
+.past-bar.is-missed { opacity: .4; }
+/* Longer than its column when only some are shown, so it may spill over its neighbours. */
+.past-label { display: flex; justify-content: center; height: 20px; padding-top: 4px; color: var(--ink-2); font-size: 12px; line-height: 16px; white-space: nowrap; }
+.past-ranges button { flex: 1; min-height: 42px; }
+.past-total { font-size: 40px; font-weight: 600; line-height: 1.1; letter-spacing: -.03em; }
+.past-people, .past-days { background: var(--surface); border: 1px solid var(--line); border-radius: 16px; }
+.past-people > li { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 10px 16px; }
+.past-people > li + li, .past-days > li + li { border-top: 1px solid var(--line); }
+.past-person { display: flex; flex-direction: column; min-width: 0; }
+.past-people .amt, .past-amounts .amt { font-weight: 600; white-space: nowrap; }
+.past-days > li { display: flex; flex-direction: column; gap: 4px; padding: 12px 16px; }
+.past-date { display: flex; justify-content: space-between; gap: 10px; font-weight: 600; }
+.past-sum { color: var(--ink-2); font-size: 13px; font-weight: 500; }
+.past-amounts li { display: flex; align-items: center; gap: 10px; min-height: 26px; }
+.past-amounts .who { flex: 1; min-width: 0; }
+.past-tag { color: var(--ink-2); font-size: 13px; white-space: nowrap; }
+.past-met { color: var(--good); font-size: 13px; font-weight: 600; white-space: nowrap; }
+
 /* ---------- sheets ---------- */
 @keyframes sheet-in { from { transform: translateY(40px); opacity: 0; } to { transform: none; opacity: 1; } }
 dialog.sheet {
